@@ -28,6 +28,7 @@ export {
   type SyncEngineOptions,
   type SyncRunResult,
   type SyncStatus,
+  type WebSocketCloseEventLike,
   type WebSocketFactory,
   type WebSocketLike,
   type WsConnectionStatus,

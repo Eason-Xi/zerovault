@@ -176,6 +176,9 @@ export class VaultSession {
         this.emit();
       },
       onSessionRevoked: async (err) => {
+        if (this.status === 'unauthenticated' && !this.account) {
+          return;
+        }
         await this.forceSignOut(
           err.code === 'REFRESH_TOKEN_REUSED'
             ? '检测到刷新令牌重放异常，当前设备会话已被安全撤销，请重新登录。'
@@ -478,9 +481,10 @@ export class VaultSession {
   }
 
   /**
-   * 主动退出登录：通知服务端吊销当前设备并清除全部本地缓存
+   * 主动退出登录：先关闭实时通道防止竞态 4003 误报，再通知服务端吊销当前设备并清除全部本地缓存
    */
   async logout(): Promise<void> {
+    this.syncEngine.stopRealtime();
     if (this.account) {
       await this.api.logout().catch(() => {});
     }
@@ -982,8 +986,19 @@ export class VaultSession {
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
-    await this.api.revokeDevice(deviceId);
-    if (this.account && deviceId === this.account.deviceId) {
+    const isCurrent = Boolean(this.account && deviceId === this.account.deviceId);
+    if (isCurrent) {
+      this.syncEngine.stopRealtime();
+    }
+    try {
+      await this.api.revokeDevice(deviceId);
+    } catch (err) {
+      if (isCurrent && this.status === 'unlocked') {
+        this.syncEngine.startRealtime();
+      }
+      throw err;
+    }
+    if (isCurrent) {
       await this.forceSignOut('已注销当前设备会话。');
     }
   }
@@ -1100,6 +1115,9 @@ export class VaultSession {
             record_scope: 'item',
             envelope: row.envelope,
           });
+          if (item.id !== row.id) {
+            continue;
+          }
           if (!isPurgedItem(item)) {
             nextItems.push(item);
           }
@@ -1111,7 +1129,10 @@ export class VaultSession {
             record_scope: 'folder',
             envelope: row.envelope,
           });
-          if (!folder.deleted_at && !row.deleted) {
+          if (folder.id !== row.id) {
+            continue;
+          }
+          if (!folder.deleted_at) {
             nextFolders.push(folder);
           }
         }

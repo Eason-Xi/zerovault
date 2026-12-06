@@ -184,7 +184,7 @@ export function SettingsModal({
                       {syncStatus.isOnline ? '网络在线' : '离线模式'}
                     </span>
                     <span className="zv-badge">
-                      WS：{syncStatus.wsStatus === 'connected' ? '已连接' : syncStatus.wsStatus === 'reconnecting' ? '重连中' : '未连接'}
+                      WS：{syncStatus.wsStatus === 'connected' ? '已连接' : syncStatus.wsStatus === 'connecting' ? '连接中' : syncStatus.wsStatus === 'reconnecting' ? '重连中' : '未连接'}
                     </span>
                     <span className="zv-badge zv-mono">rev.{syncStatus.latestRevision}</span>
                     {syncStatus.pendingCount > 0 ? (

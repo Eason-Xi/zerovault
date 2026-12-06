@@ -100,6 +100,7 @@ export interface RecoverCompleteResponse {
 
 export interface PullSyncResponse {
   latest_revision: number;
+  has_more?: boolean;
   records: EncryptedRecord[];
 }
 
@@ -137,6 +138,26 @@ export interface VaultUpdatedEvent {
   revision: number;
   source_device_id?: string;
 }
+
+export interface WsAuthRequest {
+  type: 'auth';
+  access_token: string;
+}
+
+export interface WsAuthOkEvent {
+  type: 'auth_ok';
+}
+
+export interface WsAuthErrorEvent {
+  type: 'auth_error';
+  code: string;
+  message: string;
+}
+
+export type WsServerEvent =
+  | VaultUpdatedEvent
+  | WsAuthOkEvent
+  | WsAuthErrorEvent;
 
 export interface ApiErrorBody {
   error: {

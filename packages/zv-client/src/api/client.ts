@@ -1,4 +1,5 @@
 import {
+  API_ERROR_MESSAGES_ZH,
   FATAL_SESSION_ERROR_CODES,
   TOKEN_EXPIRED_ERROR_CODES,
   ZvApiError,
@@ -89,10 +90,20 @@ export class ApiClient {
     this.onSessionRevoked = hooks.onSessionRevoked;
   }
 
-  buildWebSocketUrl(accessToken: string): string {
+  /**
+   * 构造无查询参数的 WebSocket 订阅地址（AUD-04：严禁拼接 ?token=，改用首帧 JSON 认证）
+   */
+  buildWebSocketUrl(_deprecatedAccessToken?: string): string {
     const base = this.requireServerUrl();
     const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-    return `${wsBase}/api/v1/vault/ws?token=${encodeURIComponent(accessToken)}`;
+    return `${wsBase}/api/v1/vault/ws`;
+  }
+
+  /**
+   * 通知会话已被撤销（供 SyncEngine 收到 WS 4003 / auth_error 时联动本地登出锁定）
+   */
+  async notifySessionRevoked(error: ZvApiError): Promise<void> {
+    await this.onSessionRevoked?.(error);
   }
 
   private requireServerUrl(): string {
@@ -104,19 +115,21 @@ export class ApiClient {
 
   private async parseErrorResponse(res: Response): Promise<ZvApiError> {
     const retryAfterHeader = res.headers.get('Retry-After');
-    const retryAfterSeconds = retryAfterHeader
-      ? Number.parseInt(retryAfterHeader, 10)
-      : undefined;
+    const parsedRetry = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : Number.NaN;
+    const retryAfterSeconds =
+      Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined;
 
     try {
       const body = (await res.json()) as Partial<ApiErrorBody>;
-      if (body?.error?.code && body?.error?.message) {
-        return new ZvApiError(
-          res.status,
-          body.error.code,
-          body.error.message,
-          Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
-        );
+      if (typeof body?.error?.code === 'string' && body.error.code.length > 0) {
+        const code = body.error.code;
+        const rawMessage =
+          typeof body.error.message === 'string' ? body.error.message.trim() : '';
+        const message =
+          rawMessage ||
+          API_ERROR_MESSAGES_ZH[code] ||
+          `服务端请求失败（HTTP ${res.status}）`;
+        return new ZvApiError(res.status, code, message, retryAfterSeconds);
       }
     } catch {
       // 响应体非标准 JSON
@@ -126,7 +139,7 @@ export class ApiClient {
       res.status,
       `HTTP_${res.status}`,
       `服务端请求失败（HTTP ${res.status}）`,
-      Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
+      retryAfterSeconds,
     );
   }
 
@@ -355,9 +368,16 @@ export class ApiClient {
     });
   }
 
-  pullSync(sinceRevision = 0): Promise<PullSyncResponse> {
+  pullSync(sinceRevision = 0, limit?: number): Promise<PullSyncResponse> {
+    const params = new URLSearchParams({
+      since_revision: String(sinceRevision),
+    });
+    if (limit !== undefined) {
+      const normalized = Math.min(1000, Math.max(1, Math.trunc(limit)));
+      params.set('limit', String(normalized));
+    }
     return this.authedRequest<PullSyncResponse>(
-      `/api/v1/vault/sync?since_revision=${encodeURIComponent(String(sinceRevision))}`,
+      `/api/v1/vault/sync?${params.toString()}`,
       { method: 'GET' },
     );
   }

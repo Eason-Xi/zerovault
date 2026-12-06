@@ -6,6 +6,9 @@ import {
   type SyncPushChange,
   VaultSession,
   WasmCryptoProvider,
+  WS_CLOSE_CODE,
+  type WebSocketCloseEventLike,
+  type WebSocketLike,
   generateUuid,
 } from '../src/index.js';
 
@@ -165,5 +168,112 @@ describe('VaultSession 状态机、内存清理、离线解锁与剪贴板倒计
     await session.logout();
     expect(session.getSnapshot().status).toBe('unauthenticated');
     expect(await storage.getAccount()).toBeNull();
+  });
+
+  test('WS 收到 4003 主动断连自动清空密钥切回 unauthenticated 并设置中文提示；主动 logout 不误报', async () => {
+    const crypto = await WasmCryptoProvider.create();
+    let lastWs: {
+      closeCalls: number;
+      triggerOpen: () => void;
+      triggerAuthOk: () => void;
+      triggerClose: (code: number, reason: string) => void;
+    } | null = null;
+
+    const createSession = () => {
+      const storage = new MemoryStorage();
+      const mockFetch: FetchLike = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/api/v1/auth/register')) {
+          return jsonRes(201, {
+            user_id: JSON.parse(String(init?.body)).user_id,
+            device_id: generateUuid(),
+            access_token: 'acc-ws',
+            expires_in: 900,
+            refresh_token: 'ref-ws',
+            refresh_expires_at: '2027-01-01T00:00:00Z',
+          });
+        }
+        if (url.endsWith('/api/v1/auth/logout')) {
+          // 模拟服务端先推送 WS 4003 再返回 logout HTTP 200 的竞态场景
+          lastWs?.triggerClose(WS_CLOSE_CODE.SESSION_REVOKED, 'session_revoked');
+          return jsonRes(200, { revoked: true });
+        }
+        return jsonRes(200, { latest_revision: 0, has_more: false, records: [] });
+      };
+
+      const session = new VaultSession({
+        crypto,
+        storage,
+        defaultServerUrl: 'http://mock-server',
+        fetchFn: mockFetch,
+        webSocketFactory: (): WebSocketLike => {
+          const sock: WebSocketLike = {
+            readyState: 0,
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            send: () => {},
+            close: () => {
+              if (lastWs) lastWs.closeCalls += 1;
+            },
+          };
+          lastWs = {
+            closeCalls: 0,
+            triggerOpen: () => {
+              (sock as { readyState: number }).readyState = 1;
+              sock.onopen?.({});
+            },
+            triggerAuthOk: () => {
+              sock.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) });
+            },
+            triggerClose: (code, reason) => {
+              (sock as { readyState: number }).readyState = 3;
+              sock.onclose?.({ code, reason } as WebSocketCloseEventLike);
+            },
+          };
+          return sock;
+        },
+      });
+      return { session, storage };
+    };
+
+    // 1. 远端踢出引发 WS 4003 断连 -> 密钥清零 + 登出 + sessionNotice 非空
+    const remoteEnv = createSession();
+    await remoteEnv.session.initialize();
+    await remoteEnv.session.register({
+      serverUrl: 'http://mock-server',
+      email: 'ws-kick@example.com',
+      masterPassword: 'ws-kick-password-123',
+    });
+    lastWs!.triggerOpen();
+    lastWs!.triggerAuthOk();
+    expect(remoteEnv.session.getSnapshot().syncStatus.wsStatus).toBe('connected');
+
+    const keyBuf = remoteEnv.session.inspectVaultKeyBufferForTesting();
+    expect(keyBuf).not.toBeNull();
+
+    lastWs!.triggerClose(WS_CLOSE_CODE.SESSION_REVOKED, 'session_revoked');
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(keyBuf!.every((b) => b === 0)).toBe(true);
+    expect(remoteEnv.session.inspectVaultKeyBufferForTesting()).toBeNull();
+    expect(remoteEnv.session.getSnapshot().status).toBe('unauthenticated');
+    expect(remoteEnv.session.getSnapshot().sessionNotice).toContain('失效');
+
+    // 2. 主动 logout 先停止 WS，不会误报 sessionNotice
+    const selfEnv = createSession();
+    await selfEnv.session.initialize();
+    await selfEnv.session.register({
+      serverUrl: 'http://mock-server',
+      email: 'ws-logout@example.com',
+      masterPassword: 'ws-logout-password-123',
+    });
+    lastWs!.triggerOpen();
+    lastWs!.triggerAuthOk();
+
+    await selfEnv.session.logout();
+    expect(selfEnv.session.getSnapshot().status).toBe('unauthenticated');
+    expect(selfEnv.session.getSnapshot().sessionNotice).toBeNull();
   });
 });
