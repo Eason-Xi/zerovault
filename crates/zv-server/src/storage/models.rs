@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use zv_core::crypto::{CipherEnvelope, KdfParams};
-use zv_core::models::{SyncAccepted, SyncConflict};
+use zv_core::models::{EncryptedRecord, SyncAccepted, SyncConflict};
 
 /// 存储层用户账户记录
 #[derive(Debug, Clone)]
@@ -48,6 +48,14 @@ pub enum RefreshOutcome {
     },
     /// Token 不存在、已过期或设备已被撤销
     Invalid,
+}
+
+/// 增量同步拉取结果（支持只读事务一致性快照与分页）
+#[derive(Debug, Clone)]
+pub struct SyncPullOutcome {
+    pub latest_revision: i64,
+    pub has_more: bool,
+    pub records: Vec<EncryptedRecord>,
 }
 
 /// 批量同步推送原子提交结果

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Algorithm, Argon2, Params, Version,
@@ -6,16 +9,19 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 use zv_core::crypto::KEY_LEN;
 
 use crate::error::ApiError;
 
 /// 服务端针对客户端提交的 auth_verifier / recovery_auth_verifier 的二次独立加盐哈希器
+/// 通过有界信号量 + `spawn_blocking` 隔离 CPU/内存密集型 Argon2id，杜绝阻塞 Tokio 异步线程与 DoS
 #[derive(Clone)]
 pub struct ServerVerifier {
     params: Params,
     dummy_phc: String,
+    semaphore: Arc<Semaphore>,
 }
 
 impl ServerVerifier {
@@ -27,18 +33,28 @@ impl ServerVerifier {
         }
         .map_err(|e| ApiError::internal(format!("invalid server argon2 params: {e}")))?;
 
-        let mut instance = Self {
-            params,
-            dummy_phc: String::new(),
-        };
+        let concurrency = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_mul(2))
+            .unwrap_or(8)
+            .clamp(4, 32);
+
         let dummy_secret = Zeroizing::new([0x42u8; KEY_LEN]);
-        let dummy_b64 = URL_SAFE_NO_PAD.encode(*dummy_secret);
-        instance.dummy_phc = instance.hash_verifier(&dummy_b64)?;
-        Ok(instance)
+        let dummy_phc = Self::hash_raw_blocking(&params, &*dummy_secret)?;
+
+        Ok(Self {
+            params,
+            dummy_phc,
+            semaphore: Arc::new(Semaphore::new(concurrency)),
+        })
     }
 
-    fn argon2(&self) -> Argon2<'_> {
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, self.params.clone())
+    fn hash_raw_blocking(params: &Params, raw: &[u8]) -> Result<String, ApiError> {
+        let salt = SaltString::generate(&mut OsRng);
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+        let phc = argon2
+            .hash_password(raw, &salt)
+            .map_err(|e| ApiError::internal(format!("server argon2 hash failed: {e}")))?;
+        Ok(phc.to_string())
     }
 
     /// 校验 Base64url verifier 合法性（恰好 32 字节）并返回零化包装的原始字节
@@ -57,32 +73,62 @@ impl ServerVerifier {
         Ok(bytes)
     }
 
-    /// 生成服务端加盐 Argon2id PHC 字符串
-    pub fn hash_verifier(&self, verifier_b64: &str) -> Result<String, ApiError> {
-        let raw = Self::decode_verifier_bytes(verifier_b64)?;
-        let salt = SaltString::generate(&mut OsRng);
-        let phc = self
-            .argon2()
-            .hash_password(&raw, &salt)
-            .map_err(|e| ApiError::internal(format!("server argon2 hash failed: {e}")))?;
-        Ok(phc.to_string())
+    async fn acquire_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::service_unavailable("SERVER_BUSY", "认证服务当前并发繁忙，请稍后重试")
+        })?
+        .map_err(|_| ApiError::internal("verifier semaphore closed"))
     }
 
-    /// 校验客户端凭证与服务端存储的 PHC 哈希
-    pub fn verify_verifier(&self, verifier_b64: &str, stored_phc: &str) -> Result<bool, ApiError> {
+    /// 异步生成服务端加盐 Argon2id PHC 字符串（在阻塞线程池执行）
+    pub async fn hash_verifier(&self, verifier_b64: &str) -> Result<String, ApiError> {
         let raw = Self::decode_verifier_bytes(verifier_b64)?;
-        let parsed = PasswordHash::new(stored_phc)
-            .map_err(|e| ApiError::internal(format!("invalid stored phc hash: {e}")))?;
-        Ok(self.argon2().verify_password(&raw, &parsed).is_ok())
+        let _permit = self.acquire_permit().await?;
+        let params = self.params.clone();
+        tokio::task::spawn_blocking(move || Self::hash_raw_blocking(&params, &raw))
+            .await
+            .map_err(|e| ApiError::internal(format!("argon2 blocking task failed: {e}")))?
     }
 
-    /// 邮箱不存在时执行一次假校验，抵御登录/恢复时序账号枚举
-    pub fn verify_dummy(&self, verifier_b64: &str) {
-        if let Ok(raw) = Self::decode_verifier_bytes(verifier_b64) {
-            if let Ok(parsed) = PasswordHash::new(&self.dummy_phc) {
-                let _ = self.argon2().verify_password(&raw, &parsed);
+    /// 异步校验客户端凭证与服务端存储的 PHC 哈希
+    pub async fn verify_verifier(
+        &self,
+        verifier_b64: &str,
+        stored_phc: &str,
+    ) -> Result<bool, ApiError> {
+        let raw = Self::decode_verifier_bytes(verifier_b64)?;
+        let _permit = self.acquire_permit().await?;
+        let params = self.params.clone();
+        let phc_owned = stored_phc.to_string();
+        tokio::task::spawn_blocking(move || {
+            let parsed = PasswordHash::new(&phc_owned)
+                .map_err(|e| ApiError::internal(format!("invalid stored phc hash: {e}")))?;
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            Ok(argon2.verify_password(&raw, &parsed).is_ok())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("argon2 blocking task failed: {e}")))?
+    }
+
+    /// 邮箱不存在时异步执行一次假校验，抵御登录/恢复时序账号枚举
+    pub async fn verify_dummy(&self, verifier_b64: &str) -> Result<(), ApiError> {
+        let raw = Self::decode_verifier_bytes(verifier_b64)?;
+        let _permit = self.acquire_permit().await?;
+        let params = self.params.clone();
+        let dummy = self.dummy_phc.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(parsed) = PasswordHash::new(&dummy) {
+                let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+                let _ = argon2.verify_password(&raw, &parsed);
             }
-        }
+        })
+        .await;
+        Ok(())
     }
 }
 

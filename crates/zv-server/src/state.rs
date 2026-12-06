@@ -16,7 +16,7 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub storage: Arc<dyn Storage>,
     pub jwt: JwtCodec,
-    pub prelogin_pepper: Arc<Vec<u8>>,
+    pub prelogin_pepper: Arc<Zeroizing<Vec<u8>>>,
     pub verifier: ServerVerifier,
     pub rate_limiter: Arc<RateLimiter>,
     pub ws_hub: Arc<WsHub>,
@@ -26,14 +26,20 @@ impl AppState {
     /// 根据配置与存储后端构建完整状态，development 模式下自动生成并持久化本地密钥
     pub async fn initialize(config: ServerConfig, storage: Arc<dyn Storage>) -> anyhow::Result<Self> {
         let jwt_secret = match &config.jwt_secret {
-            Some(s) => s.clone(),
-            None => load_or_generate_secret(&*storage, "jwt_secret").await?,
+            Some(s) => Zeroizing::new(s.clone()),
+            None => Zeroizing::new(load_or_generate_secret(&*storage, "jwt_secret").await?),
         };
 
         let prelogin_pepper = match &config.prelogin_pepper {
-            Some(s) => s.clone(),
-            None => load_or_generate_secret(&*storage, "prelogin_pepper").await?,
+            Some(s) => Zeroizing::new(s.clone()),
+            None => Zeroizing::new(load_or_generate_secret(&*storage, "prelogin_pepper").await?),
         };
+
+        if config.jwt_secret.is_none() || config.prelogin_pepper.is_none() {
+            tracing::warn!(
+                "未显式配置 ZV_JWT_SECRET / ZV_PRELOGIN_PEPPER，当前以开发模式从本地数据库加载或生成随机密钥；生产部署请设置环境变量并启用 ZV_ENV=production"
+            );
+        }
 
         let jwt = JwtCodec::new(&jwt_secret);
         let verifier = ServerVerifier::new(config.fast_server_hash)

@@ -10,14 +10,38 @@ use crate::error::{Result, ZvError};
 /// 密钥字节长度（统一 256-bit）
 pub const KEY_LEN: usize = 32;
 
-/// 规范化邮箱地址（去除首尾空白并转为小写）
+/// 规范化邮箱地址（去除首尾空白、转为小写并执行严格格式与长度校验）
 pub fn canonicalize_email(email: &str) -> Result<String> {
     let normalized = email.trim().to_lowercase();
-    if normalized.is_empty() || !normalized.contains('@') {
+    if normalized.is_empty()
+        || normalized.len() > 254
+        || normalized.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ZvError::InvalidInput(
+            "邮箱格式非法或包含无效字符/超长内容".into(),
+        ));
+    }
+
+    let Some((local, domain)) = normalized.split_once('@') else {
+        return Err(ZvError::InvalidInput(
+            "邮箱格式非法，必须包含有效的用户名与域名".into(),
+        ));
+    };
+
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
         return Err(ZvError::InvalidInput(
             "邮箱格式非法，必须包含有效的域名与用户名".into(),
         ));
     }
+
     Ok(normalized)
 }
 

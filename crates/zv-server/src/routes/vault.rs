@@ -1,9 +1,16 @@
+use std::time::Duration;
+
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        ws::{
+            rejection::WebSocketUpgradeRejection, CloseFrame, Message, WebSocket, WebSocketUpgrade,
+        },
+        State,
     },
-    http::{header::AUTHORIZATION, HeaderMap},
+    http::{
+        header::{AUTHORIZATION, ORIGIN},
+        HeaderMap, Uri,
+    },
     response::Response,
     Json,
 };
@@ -11,29 +18,41 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::time::MissedTickBehavior;
 use zv_core::models::{EncryptedRecord, SyncAccepted, SyncConflict, SyncPushChange};
 
 use crate::auth::{authenticate_token, AuthUser};
 use crate::error::ApiError;
+use crate::extractors::{ApiJson, ApiQuery};
+use crate::routes::auth::ClientIp;
 use crate::state::AppState;
+use crate::ws::{WsCloseReason, WsSubscription};
+
+/// 首帧认证超时窗口（5 秒）
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// WebSocket 心跳间隔（30 秒）
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 pub struct PullQuery {
     #[serde(default)]
     pub since_revision: i64,
+    #[serde(default)]
+    pub limit: Option<i64>,
 }
 
 #[derive(Serialize)]
 pub struct PullResponse {
     pub latest_revision: i64,
+    pub has_more: bool,
     pub records: Vec<EncryptedRecord>,
 }
 
-/// 增量拉取密文记录（revision > since_revision）
+/// 增量拉取密文记录（revision > since_revision，支持可选 limit 分页）
 pub async fn pull_sync(
     State(state): State<AppState>,
     auth: AuthUser,
-    Query(query): Query<PullQuery>,
+    ApiQuery(query): ApiQuery<PullQuery>,
 ) -> Result<Json<PullResponse>, ApiError> {
     if query.since_revision < 0 {
         return Err(ApiError::bad_request(
@@ -41,13 +60,23 @@ pub async fn pull_sync(
             "since_revision 不能为负数",
         ));
     }
-    let (latest_revision, records) = state
+    if let Some(lim) = query.limit {
+        if !(1..=1000).contains(&lim) {
+            return Err(ApiError::bad_request(
+                "INVALID_QUERY",
+                "limit 必须在 1..=1000 之间",
+            ));
+        }
+    }
+
+    let outcome = state
         .storage
-        .pull_sync(auth.user_id, query.since_revision)
+        .pull_sync(auth.user_id, query.since_revision, query.limit)
         .await?;
     Ok(Json(PullResponse {
-        latest_revision,
-        records,
+        latest_revision: outcome.latest_revision,
+        has_more: outcome.has_more,
+        records: outcome.records,
     }))
 }
 
@@ -67,7 +96,7 @@ pub struct PushResponse {
 pub async fn push_sync(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(req): Json<PushRequest>,
+    ApiJson(req): ApiJson<PushRequest>,
 ) -> Result<Json<PushResponse>, ApiError> {
     let outcome = state
         .storage
@@ -90,55 +119,278 @@ pub async fn push_sync(
 }
 
 #[derive(Deserialize)]
-pub struct WsAuthQuery {
-    #[serde(default)]
-    pub token: Option<String>,
+struct WsAuthFrame {
+    #[serde(rename = "type")]
+    frame_type: String,
+    access_token: String,
 }
 
-/// WebSocket 实时变更订阅端点（同时支持 Bearer 头与 `?token=` 查询参数）
+#[derive(Serialize)]
+struct WsAuthOkFrame {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+}
+
+#[derive(Serialize)]
+struct WsAuthErrFrame<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    code: &'a str,
+    message: &'a str,
+}
+
+/// WebSocket 实时变更订阅端点：
+/// - 禁止通过 `?token=` 查询参数传递 JWT（直接 400 `QUERY_TOKEN_FORBIDDEN`）
+/// - 原生客户端可通过 `Authorization: Bearer <token>` 握手鉴权
+/// - 浏览器端不带 `Authorization` 头，升级后限时 5 秒发送首帧 JSON `{"type":"auth","access_token":"<jwt>"}`
 pub async fn ws_handler(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
-    Query(query): Query<WsAuthQuery>,
-    ws: WebSocketUpgrade,
+    uri: Uri,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
-    let bearer = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
-        .map(str::to_string);
+    state.rate_limiter.check_auth("ws", &ip, None)?;
 
-    let token = bearer
-        .or(query.token)
-        .ok_or_else(|| ApiError::unauthorized("MISSING_TOKEN", "WebSocket 连接缺少认证令牌"))?;
-
-    let auth = authenticate_token(&state, &token).await?;
-    Ok(ws.on_upgrade(move |socket| handle_ws_socket(socket, state, auth)))
-}
-
-async fn handle_ws_socket(socket: WebSocket, state: AppState, auth: AuthUser) {
-    let (mut sender, mut receiver) = socket.split();
-    let mut rx = state.ws_hub.subscribe(auth.user_id);
-
-    let send_task = tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
-                }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
-            }
-        }
-    });
-
-    while let Some(Ok(msg)) = receiver.next().await {
-        if matches!(msg, Message::Close(_)) {
-            break;
+    if let Some(q) = uri.query() {
+        if q.split('&').any(|pair| {
+            pair.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case("token"))
+        }) {
+            return Err(ApiError::bad_request(
+                "QUERY_TOKEN_FORBIDDEN",
+                "禁止通过 URL 查询参数传递认证令牌，请改用 Authorization Bearer 头或首帧 JSON 认证",
+            ));
         }
     }
 
-    send_task.abort();
+    if !state.config.cors_origins.is_empty()
+        && !state.config.cors_origins.iter().any(|o| o == "*")
+    {
+        if let Some(origin_hdr) = headers.get(ORIGIN) {
+            let origin = origin_hdr.to_str().map_err(|_| {
+                ApiError::forbidden("ORIGIN_NOT_ALLOWED", "WebSocket 请求 Origin 编码无效")
+            })?;
+            if !state.config.cors_origins.iter().any(|allowed| allowed == origin) {
+                return Err(ApiError::forbidden(
+                    "ORIGIN_NOT_ALLOWED",
+                    "WebSocket 请求 Origin 不在允许列表中",
+                ));
+            }
+        }
+    }
+
+    if let Some(auth_val) = headers.get(AUTHORIZATION) {
+        let auth_str = auth_val.to_str().map_err(|_| {
+            ApiError::unauthorized("INVALID_AUTH_HEADER", "Authorization 头编码无效")
+        })?;
+        let token = auth_str
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_str.strip_prefix("bearer "))
+            .ok_or_else(|| {
+                ApiError::unauthorized("INVALID_AUTH_HEADER", "认证头必须使用 Bearer 格式")
+            })?;
+
+        let auth = authenticate_token(&state, token).await?;
+        let ws = ws.map_err(|_| {
+            ApiError::bad_request("REQUEST_ERROR", "请求必须携带有效 WebSocket 升级头")
+        })?;
+        let sub = state.ws_hub.register(auth.user_id, auth.device_id)?;
+        return Ok(ws.on_upgrade(move |socket| run_authenticated_ws(socket, auth, sub)));
+    }
+
+    let ws = ws.map_err(|_| {
+        ApiError::bad_request("REQUEST_ERROR", "请求必须携带有效 WebSocket 升级头")
+    })?;
+    Ok(ws.on_upgrade(move |socket| handle_first_frame_auth_ws(socket, state)))
+}
+
+async fn send_close_with_reason(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: u16,
+    reason: &str,
+) {
+    let _ = sender
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.to_string().into(),
+        })))
+        .await;
+    let _ = sender.close().await;
+}
+
+async fn send_auth_error_and_close(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    close_code: u16,
+    err_code: &str,
+    message: &str,
+) {
+    if let Ok(json) = serde_json::to_string(&WsAuthErrFrame {
+        frame_type: "auth_error",
+        code: err_code,
+        message,
+    }) {
+        let _ = sender.send(Message::Text(json.into())).await;
+    }
+    send_close_with_reason(sender, close_code, err_code).await;
+}
+
+async fn handle_first_frame_auth_ws(socket: WebSocket, state: AppState) {
+    let (mut sender, mut receiver) = socket.split();
+
+    let first_frame = tokio::time::timeout(WS_AUTH_TIMEOUT, async {
+        while let Some(msg_res) = receiver.next().await {
+            match msg_res {
+                Ok(Message::Ping(data)) => {
+                    let _ = sender.send(Message::Pong(data)).await;
+                }
+                Ok(Message::Pong(_)) => continue,
+                Ok(Message::Text(txt)) => return Ok(txt.to_string()),
+                Ok(Message::Close(_)) => return Err(("CLIENT_CLOSED", "客户端已关闭连接")),
+                Ok(_) => return Err(("INVALID_AUTH_FRAME", "首帧认证必须为 JSON 文本消息")),
+                Err(_) => return Err(("WS_READ_ERROR", "读取认证帧失败")),
+            }
+        }
+        Err(("CLIENT_CLOSED", "连接在认证前已断开"))
+    })
+    .await;
+
+    let raw_text = match first_frame {
+        Ok(Ok(txt)) => txt,
+        Ok(Err((code, msg))) => {
+            if code != "CLIENT_CLOSED" {
+                send_auth_error_and_close(&mut sender, 4001, code, msg).await;
+            }
+            return;
+        }
+        Err(_) => {
+            send_auth_error_and_close(
+                &mut sender,
+                4008,
+                "AUTH_TIMEOUT",
+                "WebSocket 首帧认证超时",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Ok(frame) = serde_json::from_str::<WsAuthFrame>(&raw_text) else {
+        send_auth_error_and_close(
+            &mut sender,
+            4001,
+            "INVALID_AUTH_FRAME",
+            "首帧认证格式错误，期望 {\"type\":\"auth\",\"access_token\":\"...\"}",
+        )
+        .await;
+        return;
+    };
+
+    if frame.frame_type != "auth" {
+        send_auth_error_and_close(
+            &mut sender,
+            4001,
+            "INVALID_AUTH_FRAME",
+            "首帧 type 必须为 auth",
+        )
+        .await;
+        return;
+    }
+
+    let auth = match authenticate_token(&state, &frame.access_token).await {
+        Ok(a) => a,
+        Err(err) => {
+            send_auth_error_and_close(&mut sender, 4001, err.code, &err.message).await;
+            return;
+        }
+    };
+
+    let sub = match state.ws_hub.register(auth.user_id, auth.device_id) {
+        Ok(s) => s,
+        Err(err) => {
+            send_auth_error_and_close(&mut sender, 4029, err.code, &err.message).await;
+            return;
+        }
+    };
+
+    if let Ok(ok_json) = serde_json::to_string(&WsAuthOkFrame {
+        frame_type: "auth_ok",
+    }) {
+        if sender.send(Message::Text(ok_json.into())).await.is_err() {
+            return;
+        }
+    }
+
+    run_ws_loop(sender, receiver, auth, sub).await;
+}
+
+async fn run_authenticated_ws(socket: WebSocket, auth: AuthUser, sub: WsSubscription) {
+    let (sender, receiver) = socket.split();
+    run_ws_loop(sender, receiver, auth, sub).await;
+}
+
+async fn run_ws_loop(
+    mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut receiver: futures_util::stream::SplitStream<WebSocket>,
+    auth: AuthUser,
+    mut sub: WsSubscription,
+) {
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // 跳过首次立即触发的 tick
+    ping_interval.tick().await;
+
+    let now_secs = Utc::now().timestamp();
+    let remaining_secs = auth.exp.saturating_sub(now_secs).max(0) as u64;
+    let expiry_sleep = tokio::time::sleep(Duration::from_secs(remaining_secs));
+    tokio::pin!(expiry_sleep);
+
+    loop {
+        tokio::select! {
+            recv_res = sub.rx.recv() => {
+                match recv_res {
+                    Ok(msg) => {
+                        if sender.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            changed = sub.close_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let reason = *sub.close_rx.borrow();
+                if let Some(reason) = reason {
+                    let (code, txt) = match reason {
+                        WsCloseReason::Revoked => (4003, "session_revoked"),
+                        WsCloseReason::TokenExpired => (4001, "token_expired"),
+                    };
+                    send_close_with_reason(&mut sender, code, txt).await;
+                    break;
+                }
+            }
+            _ = &mut expiry_sleep => {
+                send_close_with_reason(&mut sender, 4001, "token_expired").await;
+                break;
+            }
+            _ = ping_interval.tick() => {
+                if sender.send(Message::Ping(vec![].into())).await.is_err() {
+                    break;
+                }
+            }
+            client_msg = receiver.next() => {
+                match client_msg {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(data))) => {
+                        if sender.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
 }

@@ -167,3 +167,63 @@ Personal,0,note,WiFi,SSID: HomeNet,,,,,,,
     assert!(res2.items[0].favorite);
     assert!(matches!(res2.items[1].data, ItemData::SecureNote { .. }));
 }
+
+#[test]
+fn bitwarden_filters_deleted_regenerates_uuids_and_preserves_csv_spaces() {
+    let now = Utc::now();
+    let active = VaultItem::new(
+        "ActiveKey",
+        ItemData::ApiKey {
+            service: None, // 无 service 的 ApiKey 也应能往返还原为 ApiKey
+            env: vec![EnvEntry {
+                key: "SECRET_KEY".into(),
+                value: "val-123".into(),
+                description: None,
+            }],
+        },
+        now,
+    );
+    let original_id = active.id;
+    let mut deleted = VaultItem::new(
+        "DeletedLogin",
+        ItemData::Login {
+            username: Some("u".into()),
+            password: Some("secret_should_not_export".into()),
+            uris: vec![],
+            totp: None,
+            password_history: vec![],
+        },
+        now,
+    );
+    deleted.deleted_at = Some(now);
+
+    let data = VaultExportData {
+        exported_at: now,
+        folders: vec![],
+        items: vec![active, deleted],
+    };
+
+    // AUD-08: 导出 Bitwarden JSON 过滤软删除条目
+    let exported = export_bitwarden_json(&data).unwrap();
+    assert!(!exported.contains("DeletedLogin"));
+    assert!(!exported.contains("secret_should_not_export"));
+
+    // AUD-19: 重新生成 UUID 防撞车 + 无 service 的 ApiKey 正确还原
+    let imported = import_bitwarden_json(&exported).unwrap();
+    assert_eq!(imported.items.len(), 1);
+    assert_ne!(imported.items[0].id, original_id);
+    assert!(matches!(
+        &imported.items[0].data,
+        ItemData::ApiKey { service: None, env } if env.len() == 1 && env[0].key == "SECRET_KEY"
+    ));
+
+    // AUD-19: CSV 保留密码首尾空白
+    let csv_spaces = "name,url,username,password,note\nSpacePw,https://example.com,alice,\"  pass with spaces  \",  note  \n";
+    let imp_csv = import_csv(csv_spaces).unwrap();
+    match &imp_csv.items[0].data {
+        ItemData::Login { password, .. } => {
+            assert_eq!(password.as_deref(), Some("  pass with spaces  "));
+        }
+        _ => panic!("expected Login"),
+    }
+}

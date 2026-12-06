@@ -43,8 +43,8 @@ impl JwtCodec {
         Ok((token, ttl_secs.max(60)))
     }
 
-    /// 验证 JWT 签名和过期时间并解析 `(user_id, device_id)`
-    pub fn verify(&self, token: &str) -> Result<(Uuid, Uuid), ApiError> {
+    /// 验证 JWT 签名和过期时间并解析 `(user_id, device_id, exp_unix_secs)`
+    pub fn verify_with_exp(&self, token: &str) -> Result<(Uuid, Uuid, i64), ApiError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.leeway = 15;
         let data = decode::<AccessClaims>(token.trim(), &self.decoding, &validation)
@@ -54,6 +54,13 @@ impl JwtCodec {
             .map_err(|_| ApiError::unauthorized("INVALID_TOKEN", "访问令牌主体格式非法"))?;
         let device_id = Uuid::parse_str(&data.claims.dev)
             .map_err(|_| ApiError::unauthorized("INVALID_TOKEN", "访问令牌设备标识非法"))?;
+        let exp = i64::try_from(data.claims.exp).unwrap_or(i64::MAX);
+        Ok((user_id, device_id, exp))
+    }
+
+    /// 验证 JWT 签名和过期时间并解析 `(user_id, device_id)`
+    pub fn verify(&self, token: &str) -> Result<(Uuid, Uuid), ApiError> {
+        let (user_id, device_id, _) = self.verify_with_exp(token)?;
         Ok((user_id, device_id))
     }
 }

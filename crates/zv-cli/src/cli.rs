@@ -3,6 +3,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[derive(Parser, Debug)]
 #[command(name = "zv", version, about = "ZeroVault 零知识加密密码管理器 CLI")]
 pub struct Cli {
+    /// 允许连接非回环明文 http:// 服务端（不安全，仅限内网/调试使用）
+    #[arg(long, global = true)]
+    pub allow_insecure_http: bool,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -69,6 +72,11 @@ pub struct RegisterArgs {
     pub server: Option<String>,
     #[arg(long)]
     pub password: Option<String>,
+    #[arg(long)]
+    pub password_stdin: bool,
+    /// 若本地既有账号存在未同步脏记录，强制丢弃并注册新账号
+    #[arg(long)]
+    pub force: bool,
     #[arg(long, default_value = "zv-cli")]
     pub device_name: String,
     #[arg(long)]
@@ -83,6 +91,11 @@ pub struct LoginArgs {
     pub server: Option<String>,
     #[arg(long)]
     pub password: Option<String>,
+    #[arg(long)]
+    pub password_stdin: bool,
+    /// 切换账号时若原账号存在未同步脏记录，强制丢弃并清理旧本地缓存
+    #[arg(long)]
+    pub force: bool,
     #[arg(long, default_value = "zv-cli")]
     pub device_name: String,
     #[arg(long)]
@@ -99,9 +112,14 @@ pub struct StatusArgs {
 pub struct UnlockArgs {
     #[arg(long)]
     pub password: Option<String>,
+    #[arg(long)]
+    pub password_stdin: bool,
     /// 仅输出原始 ZV_SESSION 密钥字符串（便于脚本中 `export ZV_SESSION=$(zv unlock --raw)`）
     #[arg(long)]
     pub raw: bool,
+    /// 仅向 stdout 输出 `export ZV_SESSION='...'` 语句（便于 `eval "$(zv unlock --export)"`）
+    #[arg(long)]
+    pub export: bool,
     /// 会话有效期（秒），默认 3600 秒
     #[arg(long, default_value_t = 3600)]
     pub ttl: i64,
@@ -302,6 +320,8 @@ pub struct ImportArgs {
     #[arg(long)]
     pub backup_password: Option<String>,
     #[arg(long)]
+    pub backup_password_stdin: bool,
+    #[arg(long)]
     pub password: Option<String>,
     #[arg(long)]
     pub json: bool,
@@ -320,6 +340,8 @@ pub struct ExportArgs {
     pub file: String,
     #[arg(long)]
     pub backup_password: Option<String>,
+    #[arg(long)]
+    pub backup_password_stdin: bool,
     #[arg(long)]
     pub password: Option<String>,
 }
@@ -351,9 +373,15 @@ pub struct RecoverArgs {
     #[arg(long)]
     pub email: String,
     #[arg(long)]
-    pub recovery_key: String,
+    pub recovery_key: Option<String>,
+    #[arg(long)]
+    pub recovery_key_file: Option<String>,
+    #[arg(long)]
+    pub recovery_key_stdin: bool,
     #[arg(long)]
     pub new_password: Option<String>,
+    #[arg(long)]
+    pub new_password_stdin: bool,
     #[arg(long)]
     pub server: Option<String>,
     #[arg(long)]

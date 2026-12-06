@@ -12,16 +12,18 @@ use chrono::Utc;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 use zv_core::crypto::{VaultKey, KEY_LEN, NONCE_LEN};
 
-use crate::store::set_file_permissions_0600;
+use crate::store::write_file_atomic_0600;
 
 pub const ENV_SESSION_KEY: &str = "ZV_SESSION";
 const SESSION_FILE_NAME: &str = "session.enc";
 
 #[derive(Serialize, Deserialize)]
 struct SessionFilePayload {
+    user_id: Uuid,
     exp: i64,
     nonce: String,
     ct: String,
@@ -31,12 +33,17 @@ fn session_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SESSION_FILE_NAME)
 }
 
-fn session_aad(exp: i64) -> Vec<u8> {
-    format!("zv:v1|cli-session|exp:{exp}").into_bytes()
+fn session_aad(user_id: Uuid, exp: i64) -> Vec<u8> {
+    format!("zv:v1|cli-session|u:{user_id}|exp:{exp}").into_bytes()
 }
 
-/// 生成随机 256-bit 会话密钥，使用 XChaCha20-Poly1305 加密 VaultKey 写入 0600 文件并返回 Base64url 会话密钥
-pub fn create_session(data_dir: &Path, vault_key: &VaultKey, ttl_secs: i64) -> Result<String> {
+/// 生成随机 256-bit 会话密钥，使用 XChaCha20-Poly1305 加密 VaultKey 原子写入 0600 文件并返回 Base64url 会话密钥
+pub fn create_session(
+    data_dir: &Path,
+    user_id: Uuid,
+    vault_key: &VaultKey,
+    ttl_secs: i64,
+) -> Result<String> {
     let mut session_key = Zeroizing::new([0u8; KEY_LEN]);
     OsRng.fill_bytes(session_key.as_mut());
 
@@ -45,7 +52,7 @@ pub fn create_session(data_dir: &Path, vault_key: &VaultKey, ttl_secs: i64) -> R
 
     let exp = Utc::now().timestamp() + ttl_secs.clamp(60, 86400);
     let cipher = XChaCha20Poly1305::new(session_key.as_ref().into());
-    let aad = session_aad(exp);
+    let aad = session_aad(user_id, exp);
     let ct = cipher
         .encrypt(
             XNonce::from_slice(&nonce),
@@ -57,6 +64,7 @@ pub fn create_session(data_dir: &Path, vault_key: &VaultKey, ttl_secs: i64) -> R
         .map_err(|e| anyhow!("加密本地会话文件失败: {e}"))?;
 
     let payload = SessionFilePayload {
+        user_id,
         exp,
         nonce: URL_SAFE_NO_PAD.encode(nonce),
         ct: URL_SAFE_NO_PAD.encode(ct),
@@ -64,20 +72,16 @@ pub fn create_session(data_dir: &Path, vault_key: &VaultKey, ttl_secs: i64) -> R
     let json = serde_json::to_vec(&payload)?;
 
     let path = session_file_path(data_dir);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)?;
-    file.write_all(&json)?;
-    file.sync_all()?;
-    set_file_permissions_0600(&path)?;
+    write_file_atomic_0600(&path, &json)?;
 
     Ok(URL_SAFE_NO_PAD.encode(*session_key))
 }
 
-/// 若设置了 `ZV_SESSION` 且 `session.enc` 有效未过期，则解密还原内存中的 VaultKey
-pub fn load_vault_key_from_session(data_dir: &Path) -> Result<Option<VaultKey>> {
+/// 若设置了 `ZV_SESSION` 且 `session.enc` 属于预期账户、有效未过期，则解密还原内存中的 VaultKey
+pub fn load_vault_key_from_session(
+    data_dir: &Path,
+    expected_user_id: Uuid,
+) -> Result<Option<VaultKey>> {
     let Ok(raw_key) = std::env::var(ENV_SESSION_KEY) else {
         return Ok(None);
     };
@@ -93,6 +97,11 @@ pub fn load_vault_key_from_session(data_dir: &Path) -> Result<Option<VaultKey>> 
 
     let file_bytes = fs::read(&path)?;
     let payload: SessionFilePayload = serde_json::from_slice(&file_bytes)?;
+    if payload.user_id != expected_user_id {
+        return Err(anyhow!(
+            "本地会话文件属于其他账号，已拒绝复用，请重新执行 `zv unlock`"
+        ));
+    }
     if Utc::now().timestamp() > payload.exp {
         let _ = clear_session(data_dir);
         return Err(anyhow!("当前会话已过期，请重新执行 `zv unlock`"));
@@ -120,7 +129,7 @@ pub fn load_vault_key_from_session(data_dir: &Path) -> Result<Option<VaultKey>> 
     let mut key_arr = Zeroizing::new([0u8; KEY_LEN]);
     key_arr.copy_from_slice(&key_bytes);
     let cipher = XChaCha20Poly1305::new(key_arr.as_ref().into());
-    let aad = session_aad(payload.exp);
+    let aad = session_aad(expected_user_id, payload.exp);
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(

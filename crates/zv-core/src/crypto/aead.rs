@@ -93,11 +93,21 @@ pub fn encrypt_with_key(
     let mut nonce = [0u8; NONCE_LEN];
     getrandom(&mut nonce)
         .map_err(|e| ZvError::CryptoError(format!("无法从 CSPRNG 生成随机 nonce: {e}")))?;
-    encrypt_with_nonce(key, &nonce, plaintext, aad)
+    encrypt_with_nonce_inner(key, &nonce, plaintext, aad)
 }
 
-/// 使用显式指定的 24 字节 Nonce 加密（仅用于黄金测试向量确定性断言，生产代码请调用 `encrypt_with_key`）
+/// 仅限测试或 `deterministic-test-vectors` 特性使用的确定性 Nonce 加密入口
+#[cfg(any(test, feature = "deterministic-test-vectors"))]
 pub fn encrypt_with_nonce(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+    aad: &AadContext<'_>,
+) -> Result<CipherEnvelope> {
+    encrypt_with_nonce_inner(key, nonce, plaintext, aad)
+}
+
+fn encrypt_with_nonce_inner(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
     plaintext: &[u8],

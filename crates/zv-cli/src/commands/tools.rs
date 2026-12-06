@@ -24,10 +24,10 @@ use crate::cli::{
     TotpArgs,
 };
 use crate::commands::{
-    encrypt_folder_row, encrypt_item_row, find_item, load_all_decrypted, obtain_password,
-    unlock_vault_key,
+    encrypt_folder_row, encrypt_item_row, find_item, load_all_decrypted, obtain_backup_password,
+    unlock_vault_key, ENV_BACKUP_PASSWORD,
 };
-use crate::store::LocalStore;
+use crate::store::{write_file_atomic_0600, LocalStore};
 
 pub fn cmd_totp(store: &LocalStore, data_dir: &Path, args: TotpArgs) -> Result<()> {
     let (account, vk) = unlock_vault_key(store, data_dir, args.password.as_deref())?;
@@ -117,8 +117,9 @@ pub fn cmd_import(store: &LocalStore, data_dir: &Path, args: ImportArgs) -> Resu
         ImportFormat::Bitwarden => import_bitwarden_json(&content)?,
         ImportFormat::Csv => import_csv(&content)?,
         ImportFormat::Zerovault => {
-            let bak_pw = obtain_password(
+            let bak_pw = obtain_backup_password(
                 args.backup_password.as_deref(),
+                args.backup_password_stdin,
                 "请输入 .zvbak 备份文件解密密码: ",
                 false,
             )?;
@@ -172,20 +173,99 @@ pub fn cmd_export(store: &LocalStore, data_dir: &Path, args: ExportArgs) -> Resu
     };
 
     let output = match args.format {
-        ExportFormat::Bitwarden => export_bitwarden_json(&data)?,
+        ExportFormat::Bitwarden => {
+            eprintln!("警告: 正在导出未加密明文 Bitwarden JSON，请妥善保管并在迁移后及时安全清除。");
+            export_bitwarden_json(&data)?
+        }
         ExportFormat::Zerovault => {
-            let bak_pw = obtain_password(
+            let need_confirm = args.backup_password.is_none()
+                && !args.backup_password_stdin
+                && std::env::var(ENV_BACKUP_PASSWORD).is_err();
+            let bak_pw = obtain_backup_password(
                 args.backup_password.as_deref(),
+                args.backup_password_stdin,
                 "请设置 .zvbak 加密备份密码: ",
-                args.backup_password.is_none() && std::env::var("ZV_MASTER_PASSWORD").is_err(),
+                need_confirm,
             )?;
             export_zvbak(&data, &bak_pw, KdfParams::default_production(), KdfPolicy::Production)?
         }
     };
 
-    fs::write(&args.file, output)?;
-    crate::store::set_file_permissions_0600(Path::new(&args.file))?;
+    write_file_atomic_0600(Path::new(&args.file), output.as_bytes())?;
     println!("导出成功: {}", args.file);
+    Ok(())
+}
+
+const BLOCKED_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "ZV_",
+    "BASH_FUNC_",
+    "GLIBC_",
+    "GCONV_",
+    "HOSTALIASES",
+];
+
+const BLOCKED_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "SHELLOPTS",
+    "PS4",
+    "PROMPT_COMMAND",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "RUSTC_WRAPPER",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "OPENSSL_CONF",
+    "OPENSSL_ENGINES",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSH_ASKPASS",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "HOME",
+    "SHELL",
+    "USER",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// P0 (AUD-01): 严格校验待注入子进程的环境变量名，拒绝非法标识符及可劫持动态链接/解释器/ZeroVault 的高危变量
+fn validate_injected_env_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 128 {
+        bail!("环境变量名长度必须在 1..=128 之间: '{name}'");
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        bail!("环境变量名不符合 POSIX 标识符规范: '{name}'");
+    }
+    let upper = name.to_ascii_uppercase();
+    if BLOCKED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || BLOCKED_ENV_NAMES.contains(&upper.as_str())
+    {
+        bail!("安全策略禁止通过 `zv env run` 注入高危环境变量: '{name}'");
+    }
     Ok(())
 }
 
@@ -199,9 +279,17 @@ pub fn cmd_env_run(store: &LocalStore, data_dir: &Path, args: EnvRunArgs) -> Res
         cmd.args(&args.command[1..]);
     }
 
+    // P0 (AUD-01): 剥离全部父进程 ZV_* 上下文变量，彻底防止子进程越权读取 ZV_SESSION / ZV_MASTER_PASSWORD 等秘密
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("ZV_") {
+            cmd.env_remove(&k);
+        }
+    }
+
     match &item.data {
         ItemData::ApiKey { env, .. } => {
             for e in env {
+                validate_injected_env_name(&e.key)?;
                 cmd.env(&e.key, &e.value);
             }
         }
@@ -222,10 +310,6 @@ pub fn cmd_env_run(store: &LocalStore, data_dir: &Path, args: EnvRunArgs) -> Res
             }
         }
         _ => bail!("`zv env run` 仅支持 ApiKey 或 Login 类型条目"),
-    }
-
-    for cf in &item.custom_fields {
-        cmd.env(&cf.name, &cf.value);
     }
 
     let status = cmd.status()?;

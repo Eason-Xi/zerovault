@@ -71,12 +71,39 @@ impl ApiError {
         }
     }
 
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "PAYLOAD_TOO_LARGE",
+            message: message.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn method_not_allowed() -> Self {
+        Self {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            code: "METHOD_NOT_ALLOWED",
+            message: "不支持的 HTTP 请求方法".to_string(),
+            retry_after_secs: None,
+        }
+    }
+
     pub fn too_many_requests(retry_after_secs: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             code: "RATE_LIMITED",
             message: message.into(),
             retry_after_secs: Some(retry_after_secs.max(1)),
+        }
+    }
+
+    pub fn service_unavailable(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message: message.into(),
+            retry_after_secs: Some(2),
         }
     }
 

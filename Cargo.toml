@@ -16,7 +16,7 @@ license = "MIT OR Apache-2.0"
 zv-core = { path = "crates/zv-core" }
 
 # 密码学与内存安全
-argon2 = { version = "0.5", features = ["std"] }
+argon2 = { version = "0.5", features = ["std", "zeroize"] }
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 hkdf = "0.12"
 hmac = "0.12"
@@ -42,6 +42,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 url = "2.5"
 regex = "1.11"
+psl = "2.1"
+percent-encoding = "2.3"
+ipnet = "2.12"
 
 # WASM
 wasm-bindgen = "0.2"

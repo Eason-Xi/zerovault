@@ -1,17 +1,27 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
-use zv_core::crypto::{CipherEnvelope, KdfParams, AEAD_ALGORITHM, ENVELOPE_VERSION, NONCE_LEN};
+use zv_core::crypto::{
+    CipherEnvelope, KdfParams, AEAD_ALGORITHM, ENVELOPE_VERSION, KEY_LEN, NONCE_LEN,
+};
 use zv_core::models::{EncryptedRecord, RecordScope, SyncAccepted, SyncConflict, SyncPushChange};
 
 use crate::error::ApiError;
 use crate::storage::{
-    BoxFuture, DeviceRecord, RefreshOutcome, Storage, SyncPushOutcome, UserRecord,
+    BoxFuture, DeviceRecord, RefreshOutcome, Storage, SyncPullOutcome, SyncPushOutcome, UserRecord,
 };
+
+/// 封装 32B VaultKey 的密文固定长度（32B key + 16B Poly1305 tag = 48 字节）
+pub const WRAPPED_KEY_CT_LEN: usize = KEY_LEN + 16;
+/// 单条同步记录最大密文字节数（256 KiB）
+pub const MAX_RECORD_CT_LEN: usize = 256 * 1024;
+/// 已使用 Refresh Token 历史保留天数
+const USED_TOKEN_RETENTION_DAYS: i64 = 90;
 
 /// 基于 SQLite（`rusqlite` bundled + WAL 模式）的零外置依赖存储实现
 #[derive(Clone)]
@@ -20,14 +30,20 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
-    /// 打开数据库文件并执行幂等迁移脚本
+    /// 打开数据库文件并强制收敛目录（0700）与库/WAL/SHM 文件权限（0600），然后执行幂等迁移
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path_ref = path.as_ref();
         if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() && parent != Path::new(".") {
-                std::fs::create_dir_all(parent)?;
+                let existed = parent.exists();
+                fs::create_dir_all(parent)?;
+                if !existed {
+                    set_dir_0700(parent)?;
+                }
             }
         }
+
+        ensure_private_db_file(path_ref)?;
 
         let conn = Connection::open(path_ref)?;
         conn.execute_batch(
@@ -40,6 +56,8 @@ impl SqliteStorage {
         )?;
 
         Self::migrate(&conn)?;
+        enforce_db_sidecar_permissions(path_ref)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -148,6 +166,80 @@ impl SqliteStorage {
     }
 }
 
+#[cfg(unix)]
+fn set_dir_0700(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_0700(_dir: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_db_file(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if path.to_str() == Some(":memory:") {
+        return Ok(());
+    }
+    if !path.exists() {
+        let _ = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+    } else {
+        tighten_file_0600(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_db_file(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_db_sidecar_permissions(db_path: &Path) -> anyhow::Result<()> {
+    if db_path.to_str() == Some(":memory:") {
+        return Ok(());
+    }
+    tighten_file_0600(db_path)?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if sidecar.exists() {
+            tighten_file_0600(&sidecar)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_db_sidecar_permissions(_db_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_file_0600(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("拒绝打开符号链接数据库文件: {}", path.display());
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        tracing::warn!(
+            path = %path.display(),
+            old_mode = format!("{mode:o}"),
+            "database_file_permissions_too_permissive_tightening_to_0600"
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn parse_dt(s: &str) -> Result<DateTime<Utc>, ApiError> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
@@ -166,7 +258,7 @@ fn parse_scope(s: &str) -> Result<RecordScope, ApiError> {
     }
 }
 
-fn validate_envelope_shape(env: &CipherEnvelope) -> Result<(), ApiError> {
+fn decode_envelope_ct(env: &CipherEnvelope) -> Result<Vec<u8>, ApiError> {
     if env.v != ENVELOPE_VERSION {
         return Err(ApiError::bad_request(
             "INVALID_ENVELOPE",
@@ -197,6 +289,34 @@ fn validate_envelope_shape(env: &CipherEnvelope) -> Result<(), ApiError> {
             "信封 ct 长度不足认证标签长度",
         ));
     }
+    Ok(ct)
+}
+
+/// 校验 VaultKey 封装信封（固定 48 字节：32B VaultKey + 16B Tag）
+pub fn validate_wrapped_key_envelope(env: &CipherEnvelope) -> Result<(), ApiError> {
+    let ct = decode_envelope_ct(env)?;
+    if ct.len() != WRAPPED_KEY_CT_LEN {
+        return Err(ApiError::bad_request(
+            "INVALID_ENVELOPE",
+            format!(
+                "封装密钥信封密文长度必须为 {} 字节，当前为 {} 字节",
+                WRAPPED_KEY_CT_LEN,
+                ct.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 校验同步业务记录信封（不超过 256 KiB 单条上限）
+pub fn validate_record_envelope(env: &CipherEnvelope) -> Result<(), ApiError> {
+    let ct = decode_envelope_ct(env)?;
+    if ct.len() > MAX_RECORD_CT_LEN {
+        return Err(ApiError::bad_request(
+            "ENVELOPE_TOO_LARGE",
+            format!("单条密文信封超过 {} 字节安全上限", MAX_RECORD_CT_LEN),
+        ));
+    }
     Ok(())
 }
 
@@ -213,7 +333,13 @@ fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
     let created_s: String = row.get(9)?;
     let updated_s: String = row.get(10)?;
 
-    let to_err = |e: String| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)));
+    let to_err = |e: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    };
 
     Ok(UserRecord {
         id: Uuid::parse_str(&id_s).map_err(|e| to_err(e.to_string()))?,
@@ -247,7 +373,13 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
     let created_s: String = row.get(7)?;
     let last_seen_s: String = row.get(8)?;
 
-    let to_err = |e: String| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)));
+    let to_err = |e: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    };
 
     Ok(DeviceRecord {
         id: Uuid::parse_str(&id_s).map_err(|e| to_err(e.to_string()))?,
@@ -504,6 +636,13 @@ impl Storage for SqliteStorage {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(ApiError::internal)?;
 
+            // 惰性清理超过 90 天的历史重放记录，控制表体积
+            let cutoff = (now - Duration::days(USED_TOKEN_RETENTION_DAYS)).to_rfc3339();
+            let _ = tx.execute(
+                "DELETE FROM used_refresh_tokens WHERE used_at < ?1",
+                [&cutoff],
+            );
+
             // 先检查是否已出现在 used_refresh_tokens（重放攻击检测）
             let reused: Option<(String, String)> = tx
                 .query_row(
@@ -674,9 +813,14 @@ impl Storage for SqliteStorage {
         &self,
         user_id: Uuid,
         since_revision: i64,
-    ) -> BoxFuture<'_, (i64, Vec<EncryptedRecord>)> {
+        limit: Option<i64>,
+    ) -> BoxFuture<'_, SyncPullOutcome> {
         Box::pin(self.run_blocking(move |conn| {
-            let latest_rev: i64 = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(ApiError::internal)?;
+
+            let latest_rev: i64 = tx
                 .query_row(
                     "SELECT current_revision FROM users WHERE id = ?1",
                     [user_id.to_string()],
@@ -686,44 +830,97 @@ impl Storage for SqliteStorage {
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::unauthorized("USER_NOT_FOUND", "用户不存在"))?;
 
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, record_scope, revision, deleted, updated_at, envelope_json
-                     FROM vault_records
-                     WHERE user_id = ?1 AND revision > ?2
-                     ORDER BY revision ASC",
-                )
-                .map_err(ApiError::internal)?;
-
-            let rows = stmt
-                .query_map(params![user_id.to_string(), since_revision], |row| {
-                    let id_s: String = row.get(0)?;
-                    let scope_s: String = row.get(1)?;
-                    let revision: i64 = row.get(2)?;
-                    let deleted_i: i64 = row.get(3)?;
-                    let updated_s: String = row.get(4)?;
-                    let env_json: String = row.get(5)?;
-                    Ok((id_s, scope_s, revision, deleted_i, updated_s, env_json))
-                })
-                .map_err(ApiError::internal)?;
-
             let mut records = Vec::new();
-            for item in rows {
-                let (id_s, scope_s, revision, deleted_i, updated_s, env_json) =
-                    item.map_err(ApiError::internal)?;
-                let envelope: CipherEnvelope =
-                    serde_json::from_str(&env_json).map_err(ApiError::internal)?;
-                records.push(EncryptedRecord {
-                    id: parse_uuid(&id_s)?,
-                    record_scope: parse_scope(&scope_s)?,
-                    revision,
-                    deleted: deleted_i != 0,
-                    updated_at: parse_dt(&updated_s)?,
-                    envelope,
-                });
+            let mut has_more = false;
+
+            if let Some(lim) = limit {
+                let lim = lim.clamp(1, 1000);
+                let fetch_lim = lim.saturating_add(1);
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, record_scope, revision, deleted, updated_at, envelope_json
+                         FROM vault_records
+                         WHERE user_id = ?1 AND revision > ?2
+                         ORDER BY revision ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(ApiError::internal)?;
+                let rows = stmt
+                    .query_map(params![user_id.to_string(), since_revision, fetch_lim], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(ApiError::internal)?;
+
+                for item in rows {
+                    let (id_s, scope_s, revision, deleted_i, updated_s, env_json) =
+                        item.map_err(ApiError::internal)?;
+                    if (records.len() as i64) >= lim {
+                        has_more = true;
+                        break;
+                    }
+                    let envelope: CipherEnvelope =
+                        serde_json::from_str(&env_json).map_err(ApiError::internal)?;
+                    records.push(EncryptedRecord {
+                        id: parse_uuid(&id_s)?,
+                        record_scope: parse_scope(&scope_s)?,
+                        revision,
+                        deleted: deleted_i != 0,
+                        updated_at: parse_dt(&updated_s)?,
+                        envelope,
+                    });
+                }
+            } else {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, record_scope, revision, deleted, updated_at, envelope_json
+                         FROM vault_records
+                         WHERE user_id = ?1 AND revision > ?2
+                         ORDER BY revision ASC",
+                    )
+                    .map_err(ApiError::internal)?;
+
+                let rows = stmt
+                    .query_map(params![user_id.to_string(), since_revision], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(ApiError::internal)?;
+
+                for item in rows {
+                    let (id_s, scope_s, revision, deleted_i, updated_s, env_json) =
+                        item.map_err(ApiError::internal)?;
+                    let envelope: CipherEnvelope =
+                        serde_json::from_str(&env_json).map_err(ApiError::internal)?;
+                    records.push(EncryptedRecord {
+                        id: parse_uuid(&id_s)?,
+                        record_scope: parse_scope(&scope_s)?,
+                        revision,
+                        deleted: deleted_i != 0,
+                        updated_at: parse_dt(&updated_s)?,
+                        envelope,
+                    });
+                }
             }
 
-            Ok((latest_rev, records))
+            tx.commit().map_err(ApiError::internal)?;
+            Ok(SyncPullOutcome {
+                latest_revision: latest_rev,
+                has_more,
+                records,
+            })
         }))
     }
 
@@ -741,7 +938,7 @@ impl Storage for SqliteStorage {
                 ));
             }
             for c in &changes {
-                validate_envelope_shape(&c.envelope)?;
+                validate_record_envelope(&c.envelope)?;
                 if c.expected_revision < 0 {
                     return Err(ApiError::bad_request(
                         "INVALID_REVISION",

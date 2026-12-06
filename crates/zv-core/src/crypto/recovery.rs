@@ -39,9 +39,7 @@ fn decode_crockford_char(ch: u8) -> Result<u8> {
         .iter()
         .position(|&c| c == normalized)
         .map(|idx| idx as u8)
-        .ok_or_else(|| {
-            ZvError::InvalidRecoveryKey(format!("恢复码包含非法字符 '{}'", ch as char))
-        })
+        .ok_or_else(|| ZvError::InvalidRecoveryKey("恢复码包含非法字符".into()))
 }
 
 /// 生成新的 256-bit 恢复主密钥
@@ -56,7 +54,7 @@ pub fn format_recovery_key(key: &RecoveryKey) -> String {
     payload[..KEY_LEN].copy_from_slice(key.as_bytes());
     payload[KEY_LEN..].copy_from_slice(&checksum);
 
-    let mut chars = Vec::with_capacity(ENCODED_CHARS);
+    let mut chars = Zeroizing::new(Vec::with_capacity(ENCODED_CHARS));
     let mut buffer: u16 = 0;
     let mut bits_in_buffer: u8 = 0;
 
@@ -93,10 +91,12 @@ pub fn parse_recovery_key(input: &str) -> Result<RecoveryKey> {
         return Err(ZvError::InvalidRecoveryKey("恢复码不能为空".into()));
     }
 
-    let filtered_all: Vec<u8> = trimmed
-        .bytes()
-        .filter(|b| !matches!(b, b'-' | b' ' | b'\t' | b'\r' | b'\n'))
-        .collect();
+    let filtered_all: Zeroizing<Vec<u8>> = Zeroizing::new(
+        trimmed
+            .bytes()
+            .filter(|b| !matches!(b, b'-' | b' ' | b'\t' | b'\r' | b'\n'))
+            .collect(),
+    );
 
     let filtered: &[u8] = if filtered_all.len() != ENCODED_CHARS
         && filtered_all.len() >= 3

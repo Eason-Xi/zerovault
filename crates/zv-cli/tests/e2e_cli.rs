@@ -1,6 +1,7 @@
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -13,22 +14,55 @@ struct RunOut {
     stderr: String,
 }
 
-async fn run_zv(data_dir: &Path, session: Option<&str>, args: &[&str]) -> RunOut {
+async fn run_zv_ext(
+    data_dir: &Path,
+    session: Option<&str>,
+    extra_env: &[(&str, &str)],
+    stdin_data: Option<&str>,
+    args: &[&str],
+) -> RunOut {
     let dir = data_dir.to_path_buf();
     let sess = session.map(ToString::to_string);
+    let owned_env: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let owned_stdin = stdin_data.map(ToString::to_string);
     let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
 
     tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zv"));
         cmd.env("ZV_DATA_DIR", &dir);
+        for k in [
+            "ZV_SESSION",
+            "ZV_MASTER_PASSWORD",
+            "ZV_BACKUP_PASSWORD",
+            "ZV_RECOVERY_KEY",
+            "ZV_ALLOW_INSECURE_HTTP",
+        ] {
+            cmd.env_remove(k);
+        }
         if let Some(s) = &sess {
             cmd.env("ZV_SESSION", s);
-        } else {
-            cmd.env_remove("ZV_SESSION");
         }
-        cmd.env_remove("ZV_MASTER_PASSWORD");
+        for (k, v) in &owned_env {
+            cmd.env(k, v);
+        }
         cmd.args(&owned_args);
-        let out = cmd.output().expect("无法执行 zv 二进制");
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if owned_stdin.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = cmd.spawn().expect("无法启动 zv 二进制");
+        if let Some(input) = owned_stdin {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(input.as_bytes());
+            }
+        }
+        let out = child.wait_with_output().expect("无法等待 zv 二进制退出");
         RunOut {
             code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).to_string(),
@@ -37,6 +71,10 @@ async fn run_zv(data_dir: &Path, session: Option<&str>, args: &[&str]) -> RunOut
     })
     .await
     .unwrap()
+}
+
+async fn run_zv(data_dir: &Path, session: Option<&str>, args: &[&str]) -> RunOut {
+    run_zv_ext(data_dir, session, &[], None, args).await
 }
 
 fn assert_ok(out: &RunOut, context: &str) {
@@ -451,6 +489,394 @@ async fn cli_full_end_to_end_lifecycle() {
     let out = run_zv(dev_a.path(), None, &["lock"]).await;
     assert_ok(&out, "dev_a lock");
     assert!(!dev_a.path().join("session.enc").exists());
+
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_security_audit_regressions() {
+    let server_dir = TempDir::new().unwrap();
+    let db_path = server_dir.path().join("audit_cli_srv.db");
+    let mut cfg = ServerConfig::for_test(db_path.to_str().unwrap(), 300);
+    cfg.kdf_policy = KdfPolicy::Production;
+    let state = AppState::with_sqlite(cfg).await.unwrap();
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 1. AUD-18: 默认拒绝非回环明文 http://，显式 --allow-insecure-http 放行并输出 stderr 告警
+    let dir_http = TempDir::new().unwrap();
+    let blocked_http = run_zv(
+        dir_http.path(),
+        None,
+        &["init", "--server", "http://vault.example.com:8080"],
+    )
+    .await;
+    assert_ne!(blocked_http.code, 0);
+
+    let allowed_http = run_zv(
+        dir_http.path(),
+        None,
+        &[
+            "--allow-insecure-http",
+            "init",
+            "--server",
+            "http://vault.example.com:8080",
+        ],
+    )
+    .await;
+    assert_ok(&allowed_http, "allow insecure http");
+    assert!(allowed_http.stderr.contains("警告"));
+
+    // 2. 注册账号 A 与账号 B
+    let dir_a = TempDir::new().unwrap();
+    let dir_b_seed = TempDir::new().unwrap();
+
+    let reg_a = run_zv(
+        dir_a.path(),
+        None,
+        &[
+            "register",
+            "--server",
+            &base_url,
+            "--email",
+            "audit-a@example.com",
+            "--password",
+            "MasterA#2026",
+            "--json",
+        ],
+    )
+    .await;
+    assert_ok(&reg_a, "register A");
+    let reg_a_json: Value = serde_json::from_str(&reg_a.stdout).unwrap();
+    let rec_key_a = reg_a_json["recovery_key"].as_str().unwrap().to_string();
+
+    let reg_b = run_zv(
+        dir_b_seed.path(),
+        None,
+        &[
+            "register",
+            "--server",
+            &base_url,
+            "--email",
+            "audit-b@example.com",
+            "--password",
+            "MasterB#2026",
+            "--json",
+        ],
+    )
+    .await;
+    assert_ok(&reg_b, "register B");
+
+    let unlock_a = run_zv(
+        dir_a.path(),
+        None,
+        &["unlock", "--password", "MasterA#2026", "--raw"],
+    )
+    .await;
+    assert_ok(&unlock_a, "unlock A");
+    let sess_a = unlock_a.stdout.trim().to_string();
+
+    // 3. AUD-01: zv env run 剥离 ZV_SESSION/ZV_MASTER_PASSWORD 并拦截高危环境变量注入
+    assert_ok(
+        &run_zv(
+            dir_a.path(),
+            Some(&sess_a),
+            &[
+                "add",
+                "--type",
+                "api_key",
+                "--name",
+                "KeepMe",
+                "--env",
+                "API_TOKEN=secret_99",
+            ],
+        )
+        .await,
+        "add KeepMe",
+    );
+    assert_ok(
+        &run_zv(
+            dir_a.path(),
+            Some(&sess_a),
+            &[
+                "add",
+                "--type",
+                "api_key",
+                "--name",
+                "TrashMe",
+                "--env",
+                "UNUSED=drop_me",
+            ],
+        )
+        .await,
+        "add TrashMe",
+    );
+    assert_ok(
+        &run_zv(
+            dir_a.path(),
+            Some(&sess_a),
+            &[
+                "add",
+                "--type",
+                "api_key",
+                "--name",
+                "EvilLd",
+                "--env",
+                "LD_PRELOAD=/tmp/evil.so",
+            ],
+        )
+        .await,
+        "add EvilLd",
+    );
+    assert_ok(
+        &run_zv(
+            dir_a.path(),
+            Some(&sess_a),
+            &[
+                "add",
+                "--type",
+                "api_key",
+                "--name",
+                "EvilPath",
+                "--env",
+                "PATH=/tmp/evil",
+            ],
+        )
+        .await,
+        "add EvilPath",
+    );
+
+    let env_ok = run_zv_ext(
+        dir_a.path(),
+        Some(&sess_a),
+        &[("ZV_MASTER_PASSWORD", "MasterA#2026")],
+        None,
+        &[
+            "env",
+            "run",
+            "--item",
+            "KeepMe",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s' \"${API_TOKEN:-NONE}\" \"${ZV_SESSION:-EMPTY}\" \"${ZV_MASTER_PASSWORD:-EMPTY}\"",
+        ],
+    )
+    .await;
+    assert_ok(&env_ok, "AUD-01 safe env run");
+    assert_eq!(env_ok.stdout, "secret_99|EMPTY|EMPTY");
+
+    let env_ld = run_zv(
+        dir_a.path(),
+        Some(&sess_a),
+        &["env", "run", "--item", "EvilLd", "--", "true"],
+    )
+    .await;
+    assert_ne!(env_ld.code, 0, "LD_PRELOAD 必须被拒绝");
+
+    let env_path = run_zv(
+        dir_a.path(),
+        Some(&sess_a),
+        &["env", "run", "--item", "EvilPath", "--", "true"],
+    )
+    .await;
+    assert_ne!(env_path.code, 0, "PATH 覆盖必须被拒绝");
+
+    // 4. AUD-08 & AUD-10: 软删除过滤 + 原子 0600 导出 + 拒绝符号链接 + ZV_BACKUP_PASSWORD 与 ZV_MASTER_PASSWORD 隔离
+    assert_ok(
+        &run_zv(dir_a.path(), Some(&sess_a), &["delete", "TrashMe"]).await,
+        "soft delete TrashMe",
+    );
+
+    let bw_path = dir_a.path().join("bw_safe.json");
+    let bw_out = run_zv(
+        dir_a.path(),
+        Some(&sess_a),
+        &[
+            "export",
+            "--format",
+            "bitwarden",
+            bw_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_ok(&bw_out, "AUD-08 export bitwarden");
+    assert!(bw_out.stderr.contains("警告"));
+    let bw_json: Value = serde_json::from_str(&std::fs::read_to_string(&bw_path).unwrap()).unwrap();
+    let exported_names: Vec<&str> = bw_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| it["name"].as_str())
+        .collect();
+    assert!(exported_names.contains(&"KeepMe"));
+    assert!(!exported_names.contains(&"TrashMe"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&bw_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir_a.path().join("real_target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let sym = dir_a.path().join("sym.json");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let sym_out = run_zv(
+            dir_a.path(),
+            Some(&sess_a),
+            &["export", "--format", "bitwarden", sym.to_str().unwrap()],
+        )
+        .await;
+        assert_ne!(sym_out.code, 0, "必须拒绝覆盖符号链接");
+    }
+
+    let zvbak_path = dir_a.path().join("isolated.zvbak");
+    let exp_bak = run_zv_ext(
+        dir_a.path(),
+        Some(&sess_a),
+        &[
+            ("ZV_MASTER_PASSWORD", "MasterA#2026"),
+            ("ZV_BACKUP_PASSWORD", "RealBakPass#1"),
+        ],
+        None,
+        &[
+            "export",
+            "--format",
+            "zerovault",
+            zvbak_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_ok(&exp_bak, "AUD-10 export with ZV_BACKUP_PASSWORD");
+
+    // 确认设置错误的 ZV_MASTER_PASSWORD 且未提供 ZV_BACKUP_PASSWORD，若传错误备份密码应失败
+    let imp_wrong = run_zv_ext(
+        dir_a.path(),
+        Some(&sess_a),
+        &[("ZV_MASTER_PASSWORD", "MasterA#2026")],
+        None,
+        &[
+            "import",
+            "--from",
+            "zerovault",
+            "--backup-password",
+            "MasterA#2026",
+            zvbak_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_ne!(imp_wrong.code, 0);
+
+    let imp_ok = run_zv_ext(
+        dir_a.path(),
+        Some(&sess_a),
+        &[("ZV_BACKUP_PASSWORD", "RealBakPass#1")],
+        None,
+        &[
+            "import",
+            "--from",
+            "zerovault",
+            zvbak_path.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .await;
+    assert_ok(&imp_ok, "AUD-10 import with ZV_BACKUP_PASSWORD");
+
+    // 5. AUD-07: 切换账号保护脏队列、强制清空旧缓存与 session.enc，跨账号会话 AAD 拒绝复用
+    let old_session_bytes = std::fs::read(dir_a.path().join("session.enc")).unwrap();
+
+    // 不带 --force 切账号登录账号 B（当前 A 存在 dirty 本地队列）应拒绝
+    let switch_blocked = run_zv(
+        dir_a.path(),
+        None,
+        &[
+            "login",
+            "--email",
+            "audit-b@example.com",
+            "--password",
+            "MasterB#2026",
+        ],
+    )
+    .await;
+    assert_ne!(switch_blocked.code, 0);
+
+    // 携带 --force 切换至账号 B：成功且清除了账号 A 的 session.enc 与 local_records
+    let switch_forced = run_zv(
+        dir_a.path(),
+        None,
+        &[
+            "login",
+            "--email",
+            "audit-b@example.com",
+            "--password",
+            "MasterB#2026",
+            "--force",
+        ],
+    )
+    .await;
+    assert_ok(&switch_forced, "AUD-07 force switch to B");
+    assert!(!dir_a.path().join("session.enc").exists());
+
+    // 将旧账号 A 的 session.enc 放回并使用 sess_a，应被 user_id + AAD 严格拒绝
+    std::fs::write(dir_a.path().join("session.enc"), &old_session_bytes).unwrap();
+    let cross_sess = run_zv(dir_a.path(), Some(&sess_a), &["list", "--json"]).await;
+    assert_ne!(cross_sess.code, 0, "跨账号 session.enc 必须被拒绝");
+    std::fs::remove_file(dir_a.path().join("session.enc")).unwrap();
+
+    let unlock_b = run_zv(
+        dir_a.path(),
+        None,
+        &["unlock", "--password", "MasterB#2026", "--raw"],
+    )
+    .await;
+    assert_ok(&unlock_b, "unlock B");
+    let sess_b = unlock_b.stdout.trim().to_string();
+    let list_b = run_zv(dir_a.path(), Some(&sess_b), &["list", "--json"]).await;
+    assert_ok(&list_b, "list B after switch");
+    assert_eq!(
+        serde_json::from_str::<Value>(&list_b.stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 6. AUD-10: --recovery-key-file 与 --new-password-stdin 无命令行暴露恢复
+    let rec_file = server_dir.path().join("rec_a.txt");
+    std::fs::write(&rec_file, format!("  {rec_key_a}  \n")).unwrap();
+    let rec_out = run_zv_ext(
+        dir_a.path(),
+        None,
+        &[],
+        Some("RecoveredNew#888\n"),
+        &[
+            "recover",
+            "--server",
+            &base_url,
+            "--email",
+            "audit-a@example.com",
+            "--recovery-key-file",
+            rec_file.to_str().unwrap(),
+            "--new-password-stdin",
+            "--json",
+        ],
+    )
+    .await;
+    assert_ok(&rec_out, "AUD-10 recover via file and stdin");
 
     server_handle.abort();
 }

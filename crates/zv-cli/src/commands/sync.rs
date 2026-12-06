@@ -1,21 +1,62 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::Utc;
 use serde_json::json;
 use uuid::Uuid;
 use zv_core::crypto::decrypt_vault_record;
-use zv_core::models::{Folder, RecordScope, SyncPushChange, VaultItem};
+use zv_core::models::{Folder, RecordScope, SyncConflict, SyncPushChange, VaultItem};
 
 use crate::cli::SyncArgs;
 use crate::client::ApiClient;
 use crate::commands::{encrypt_folder_row, encrypt_item_row, unlock_vault_key};
 use crate::store::LocalStore;
 
-/// 执行完整双向增量同步：推送本地变更（安全保留冲突副本）+ 拉取远端新增修订
-pub async fn cmd_sync(store: &mut LocalStore, data_dir: &Path, args: SyncArgs) -> Result<()> {
+const MAX_PUSH_BATCH_ITEMS: usize = 200;
+const MAX_PUSH_BATCH_BYTES: usize = 2 * 1024 * 1024;
+const PULL_PAGE_LIMIT: i64 = 500;
+
+async fn push_in_batches(
+    client: &ApiClient,
+    store: &LocalStore,
+    changes: &[SyncPushChange],
+) -> Result<(usize, Vec<SyncConflict>)> {
+    let mut accepted_count = 0usize;
+    let mut conflicts = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < changes.len() {
+        let start = idx;
+        let mut batch_bytes = 0usize;
+        while idx < changes.len() && (idx - start) < MAX_PUSH_BATCH_ITEMS {
+            let est = 256 + changes[idx].envelope.nonce.len() + changes[idx].envelope.ct.len();
+            if idx > start && batch_bytes + est > MAX_PUSH_BATCH_BYTES {
+                break;
+            }
+            batch_bytes += est;
+            idx += 1;
+        }
+
+        let resp = client.push_sync(store, &changes[start..idx]).await?;
+        for acc in &resp.accepted {
+            store.mark_record_synced(acc.id, acc.revision, acc.updated_at)?;
+            accepted_count += 1;
+        }
+        conflicts.extend(resp.conflicts);
+    }
+
+    Ok((accepted_count, conflicts))
+}
+
+/// 执行完整双向增量同步：分片推送本地变更（安全保留冲突副本）+ 分页拉取远端新增修订
+pub async fn cmd_sync(
+    store: &mut LocalStore,
+    data_dir: &Path,
+    args: SyncArgs,
+    allow_insecure_http: bool,
+) -> Result<()> {
     let account = store.require_account()?;
-    let client = ApiClient::new(&account.server_url)?;
+    let client = ApiClient::new(&account.server_url, allow_insecure_http)?;
 
     let dirty_rows = store.list_dirty_records()?;
     let mut pushed_count = 0_usize;
@@ -33,19 +74,15 @@ pub async fn cmd_sync(store: &mut LocalStore, data_dir: &Path, args: SyncArgs) -
             })
             .collect();
 
-        let push_resp = client.push_sync(store, &changes).await?;
+        let (batch_pushed, conflicts) = push_in_batches(&client, store, &changes).await?;
+        pushed_count += batch_pushed;
 
-        for acc in &push_resp.accepted {
-            store.mark_record_synced(acc.id, acc.revision, acc.updated_at)?;
-            pushed_count += 1;
-        }
-
-        if !push_resp.conflicts.is_empty() {
+        if !conflicts.is_empty() {
             let (_, vk) = unlock_vault_key(store, data_dir, None)?;
             let mut copy_changes = Vec::new();
             let now = Utc::now();
 
-            for conflict in &push_resp.conflicts {
+            for conflict in &conflicts {
                 conflict_count += 1;
                 if let Some(local_row) = dirty_rows.iter().find(|r| r.id == conflict.id) {
                     match local_row.record_scope {
@@ -57,6 +94,13 @@ pub async fn cmd_sync(store: &mut LocalStore, data_dir: &Path, args: SyncArgs) -
                                 RecordScope::Item,
                                 &local_row.envelope,
                             )?;
+                            if local_item.id != local_row.id {
+                                bail!(
+                                    "冲突记录 {} 明文 item.id ({}) 不一致",
+                                    local_row.id,
+                                    local_item.id
+                                );
+                            }
                             local_item.id = Uuid::new_v4();
                             local_item.name = format!(
                                 "{} [Conflict {}]",
@@ -83,6 +127,13 @@ pub async fn cmd_sync(store: &mut LocalStore, data_dir: &Path, args: SyncArgs) -
                                 RecordScope::Folder,
                                 &local_row.envelope,
                             )?;
+                            if local_folder.id != local_row.id {
+                                bail!(
+                                    "冲突记录 {} 明文 folder.id ({}) 不一致",
+                                    local_row.id,
+                                    local_folder.id
+                                );
+                            }
                             local_folder.id = Uuid::new_v4();
                             local_folder.name = format!(
                                 "{} [Conflict {}]",
@@ -120,21 +171,38 @@ pub async fn cmd_sync(store: &mut LocalStore, data_dir: &Path, args: SyncArgs) -
             }
 
             if !copy_changes.is_empty() {
-                let copy_resp = client.push_sync(store, &copy_changes).await?;
-                for acc in &copy_resp.accepted {
-                    store.mark_record_synced(acc.id, acc.revision, acc.updated_at)?;
-                }
+                let _ = push_in_batches(&client, store, &copy_changes).await?;
             }
         }
     }
 
-    // 拉取远端增量（从本地 last_synced_revision 之后开始）
-    let latest_acc = store.require_account()?;
-    let pull_resp = client
-        .pull_sync(store, latest_acc.last_synced_revision)
-        .await?;
-    let pulled_count = pull_resp.records.len();
-    store.apply_pulled_records(&pull_resp.records, pull_resp.latest_revision)?;
+    // 分页拉取远端增量（从本地 last_synced_revision 之后开始）
+    let mut cursor = store.require_account()?.last_synced_revision;
+    let mut pulled_count = 0usize;
+
+    let latest_revision = loop {
+        let pull_resp = client
+            .pull_sync(store, cursor, Some(PULL_PAGE_LIMIT))
+            .await?;
+        pulled_count += pull_resp.records.len();
+
+        if pull_resp.has_more {
+            let Some(last_rec) = pull_resp.records.last() else {
+                store.apply_pulled_records(&pull_resp.records, pull_resp.latest_revision)?;
+                break pull_resp.latest_revision;
+            };
+            let next_cursor = last_rec.revision;
+            if next_cursor <= cursor {
+                store.apply_pulled_records(&pull_resp.records, next_cursor)?;
+                break pull_resp.latest_revision;
+            }
+            store.apply_pulled_records(&pull_resp.records, next_cursor)?;
+            cursor = next_cursor;
+        } else {
+            store.apply_pulled_records(&pull_resp.records, pull_resp.latest_revision)?;
+            break pull_resp.latest_revision;
+        }
+    };
 
     if args.json {
         println!(
@@ -143,13 +211,12 @@ pub async fn cmd_sync(store: &mut LocalStore, data_dir: &Path, args: SyncArgs) -
                 "pushed": pushed_count,
                 "conflicts": conflict_count,
                 "pulled": pulled_count,
-                "latest_revision": pull_resp.latest_revision
+                "latest_revision": latest_revision
             }))?
         );
     } else {
         println!(
-            "同步完成: 推送 {pushed_count} 条，冲突保留副本 {conflict_count} 条，拉取 {pulled_count} 条，当前修订号 {}",
-            pull_resp.latest_revision
+            "同步完成: 推送 {pushed_count} 条，冲突保留副本 {conflict_count} 条，拉取 {pulled_count} 条，当前修订号 {latest_revision}"
         );
     }
     Ok(())
