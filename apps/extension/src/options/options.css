@@ -1,0 +1,80 @@
+html,
+body,
+#root {
+  min-height: 100%;
+  background: var(--zv-bg-canvas);
+  color: var(--zv-text-primary);
+}
+
+.zvo-page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 28px 20px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.zvo-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--zv-border);
+}
+
+.zvo-card {
+  background: var(--zv-bg-surface);
+  border: 1px solid var(--zv-border);
+  border-radius: var(--zv-radius-lg);
+  padding: 20px;
+  box-shadow: var(--zv-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.zvo-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.zvo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.zvo-row-desc {
+  font-size: 12.5px;
+  color: var(--zv-text-muted);
+  margin-top: 2px;
+}
+
+.zvo-domain-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.zvo-domain-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--zv-bg-subtle);
+  border: 1px solid var(--zv-border);
+  font-size: 12.5px;
+}
+
+.zvo-theme-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
