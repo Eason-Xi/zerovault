@@ -1,0 +1,30 @@
+[package]
+name = "zv-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZeroVault 核心密码学与本地业务逻辑的 WebAssembly 绑定"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+insecure-test-kdf = ["zv-core/insecure-test-kdf"]
+
+[dependencies]
+zv-core.workspace = true
+wasm-bindgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+chrono = { version = "0.4", features = ["serde", "wasmbind"] }
+
+[dev-dependencies]
+chrono.workspace = true
+zv-core = { path = "../zv-core", features = ["insecure-test-kdf"] }

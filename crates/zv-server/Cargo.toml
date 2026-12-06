@@ -1,0 +1,40 @@
+[package]
+name = "zv-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZeroVault 零知识端到端加密同步服务端（Axum + SQLite）"
+
+[features]
+default = []
+insecure-test-kdf = ["zv-core/insecure-test-kdf"]
+
+[dependencies]
+zv-core.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+rusqlite.workspace = true
+argon2.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+zv-core = { path = "../zv-core", features = ["insecure-test-kdf"] }
+zv-server = { path = ".", features = ["insecure-test-kdf"] }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

@@ -1,0 +1,42 @@
+[package]
+name = "zv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZeroVault 零知识密码学核心与跨平台领域模型"
+
+[features]
+default = []
+# 仅用于单元/集成测试的快速 KDF 参数策略，严禁在生产环境启用
+insecure-test-kdf = []
+
+[dependencies]
+argon2.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+url.workspace = true
+regex.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+chrono = { version = "0.4", features = ["serde", "wasmbind"] }
+
+[dev-dependencies]
+hex.workspace = true
+zv-core = { path = ".", features = ["insecure-test-kdf"] }

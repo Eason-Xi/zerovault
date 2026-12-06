@@ -1,0 +1,678 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
+use uuid::Uuid;
+use zv_core::crypto::{
+    decrypt_vault_record, derive_login_material, derive_recovery_material, encrypt_vault_record,
+    prepare_registration, recover_and_reset_password, rotate_master_password,
+    unwrap_vault_key_with_master, CipherEnvelope, KdfParams, KdfPolicy,
+};
+use zv_core::models::{EncryptedRecord, ItemData, RecordScope, SyncPushChange, VaultItem};
+use zv_server::{build_router, AppState, ServerConfig};
+
+async fn spawn_test_server(rate_limit_per_min: u32) -> (String, TempDir, tokio::task::JoinHandle<()>) {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("server.db");
+    let cfg = ServerConfig::for_test(db_path.to_str().unwrap(), rate_limit_per_min);
+    let state = AppState::with_sqlite(cfg).await.unwrap();
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    (format!("http://{addr}"), dir, handle)
+}
+
+#[tokio::test]
+async fn server_rejects_weak_kdf_in_production_policy() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("prod_policy.db");
+    let mut cfg = ServerConfig::for_test(db_path.to_str().unwrap(), 60);
+    cfg.kdf_policy = KdfPolicy::Production;
+    let state = AppState::with_sqlite(cfg).await.unwrap();
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let reg = prepare_registration(
+        "prod-check@example.com",
+        "StrongPass#1",
+        KdfParams::default_test_fast(),
+        KdfPolicy::TestFast,
+    )
+    .unwrap();
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/api/v1/auth/register"))
+        .json(&json!({
+            "user_id": reg.bundle.user_id,
+            "email": reg.bundle.email,
+            "kdf": reg.bundle.kdf,
+            "kdf_salt": reg.bundle.kdf_salt,
+            "auth_verifier": reg.bundle.auth_verifier,
+            "recovery_auth_verifier": reg.bundle.recovery_auth_verifier,
+            "master_wrapped_vault_key": reg.bundle.master_wrapped_vault_key,
+            "recovery_wrapped_vault_key": reg.bundle.recovery_wrapped_vault_key,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "INVALID_KDF_PARAMS");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn full_sync_auth_ws_conflict_recovery_and_device_management() {
+    let (base, _dir, handle) = spawn_test_server(120).await;
+    let client = reqwest::Client::new();
+
+    // 1. /health 与安全响应头检查
+    let health = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(health.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(health.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(health.headers().get("referrer-policy").unwrap(), "no-referrer");
+
+    // 2. prelogin 防账号枚举：未知邮箱返回稳定伪 salt，与注册格式一致
+    let pre1: Value = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .json(&json!({ "email": "unknown@example.com" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pre2: Value = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .json(&json!({ "email": "UNKNOWN@Example.COM " }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre1["kdf_salt"], pre2["kdf_salt"]);
+    assert_eq!(pre1["kdf_salt"].as_str().unwrap().len(), 43);
+
+    // 3. 注册与重复邮箱冲突检查
+    let kdf = KdfParams::default_test_fast();
+    let policy = KdfPolicy::TestFast;
+    let reg = prepare_registration("alice@example.com", "Master#Pass1", kdf.clone(), policy)
+        .unwrap();
+
+    let reg_resp = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({
+            "user_id": reg.bundle.user_id,
+            "email": reg.bundle.email,
+            "kdf": reg.bundle.kdf,
+            "kdf_salt": reg.bundle.kdf_salt,
+            "auth_verifier": reg.bundle.auth_verifier,
+            "recovery_auth_verifier": reg.bundle.recovery_auth_verifier,
+            "master_wrapped_vault_key": reg.bundle.master_wrapped_vault_key,
+            "recovery_wrapped_vault_key": reg.bundle.recovery_wrapped_vault_key,
+            "device_name": "Device A",
+            "platform": "cli"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), 201);
+    let dev_a: Value = reg_resp.json().await.unwrap();
+    let token_a_init = dev_a["access_token"].as_str().unwrap().to_string();
+    let refresh_a1 = dev_a["refresh_token"].as_str().unwrap().to_string();
+
+    // 校验 token_a_init 初始有效
+    let init_dev_check = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token_a_init)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_dev_check.status(), 200);
+
+    let dup_resp = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({
+            "user_id": Uuid::new_v4(),
+            "email": "ALICE@example.com",
+            "kdf": reg.bundle.kdf,
+            "kdf_salt": reg.bundle.kdf_salt,
+            "auth_verifier": reg.bundle.auth_verifier,
+            "recovery_auth_verifier": reg.bundle.recovery_auth_verifier,
+            "master_wrapped_vault_key": reg.bundle.master_wrapped_vault_key,
+            "recovery_wrapped_vault_key": reg.bundle.recovery_wrapped_vault_key,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), 409);
+
+    // 4. Refresh 轮换 + 重放检测自动撤销设备
+    let ref_ok = client
+        .post(format!("{base}/api/v1/auth/refresh"))
+        .json(&json!({ "refresh_token": refresh_a1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_ok.status(), 200);
+    let ref_body: Value = ref_ok.json().await.unwrap();
+    let token_a = ref_body["access_token"].as_str().unwrap().to_string();
+
+    // 重放旧 refresh_token -> 401 REFRESH_TOKEN_REUSED，并立即吊销 Device A
+    let replay = client
+        .post(format!("{base}/api/v1/auth/refresh"))
+        .json(&json!({ "refresh_token": refresh_a1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 401);
+    let replay_json: Value = replay.json().await.unwrap();
+    assert_eq!(replay_json["error"]["code"], "REFRESH_TOKEN_REUSED");
+
+    // Device A 现存 Access Token 立即失效
+    let revoked_check = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_check.status(), 401);
+
+    // 5. 错误密码登录 401，正确密码双设备登录
+    let bad_login = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "auth_verifier": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), 401);
+
+    let prelogin_alice: Value = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .json(&json!({ "email": "alice@example.com" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_kdf: KdfParams = serde_json::from_value(prelogin_alice["kdf"].clone()).unwrap();
+    let mat = derive_login_material(
+        "Master#Pass1",
+        prelogin_alice["kdf_salt"].as_str().unwrap(),
+        &alice_kdf,
+        policy,
+    )
+    .unwrap();
+
+    let login_a: Value = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "auth_verifier": mat.auth_verifier,
+            "device_name": "MacBook Pro",
+            "platform": "desktop"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_mac = login_a["access_token"].as_str().unwrap().to_string();
+    let dev_mac_id: Uuid = serde_json::from_value(login_a["device_id"].clone()).unwrap();
+    let wrapped_vk: CipherEnvelope =
+        serde_json::from_value(login_a["master_wrapped_vault_key"].clone()).unwrap();
+    let vault_key = unwrap_vault_key_with_master(reg.bundle.user_id, &mat.master_wrap_key, &wrapped_vk).unwrap();
+
+    let login_b: Value = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "auth_verifier": mat.auth_verifier,
+            "device_name": "Chrome Ext",
+            "platform": "extension"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_ext = login_b["access_token"].as_str().unwrap().to_string();
+    let dev_ext_id: Uuid = serde_json::from_value(login_b["device_id"].clone()).unwrap();
+
+    // 6. WebSocket 实时订阅（使用 ?token= 查询参数连接 Chrome Ext）
+    let ws_url = format!("{}/api/v1/vault/ws?token={token_ext}", base.replace("http://", "ws://"));
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
+
+    // 7. 设备 MacBook Push 一条加密条目 -> WebSocket 立刻收到通知 -> 设备 Ext 增量拉取并解密
+    let mut item = VaultItem::new(
+        "GitHub",
+        ItemData::Login {
+            username: Some("alice".into()),
+            password: Some("GH-Secret-v1".into()),
+            uris: vec![],
+            totp: None,
+            password_history: vec![],
+        },
+        Utc::now(),
+    );
+    let env1 = encrypt_vault_record(
+        &vault_key,
+        reg.bundle.user_id,
+        item.id,
+        RecordScope::Item,
+        &item,
+    )
+    .unwrap();
+
+    let push1: Value = client
+        .post(format!("{base}/api/v1/vault/sync"))
+        .bearer_auth(&token_mac)
+        .json(&json!({
+            "changes": [SyncPushChange {
+                id: item.id,
+                record_scope: RecordScope::Item,
+                expected_revision: 0,
+                deleted: false,
+                envelope: env1,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(push1["new_revision"], 1);
+    assert_eq!(push1["accepted"].as_array().unwrap().len(), 1);
+    assert!(push1["conflicts"].as_array().unwrap().is_empty());
+
+    // 校验 WebSocket 收到 vault_updated 帧
+    let ws_frame = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+        .await
+        .expect("等待 WebSocket 推送超时")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(txt) = ws_frame else {
+        panic!("期望收到文本帧");
+    };
+    let ws_event: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(ws_event["type"], "vault_updated");
+    assert_eq!(ws_event["revision"], 1);
+    assert_eq!(ws_event["source_device_id"], dev_mac_id.to_string());
+    drop(ws_stream);
+
+    // 另测 Authorization Header 方式握手 WebSocket
+    let mut req = format!("{}/api/v1/vault/ws", base.replace("http://", "ws://"))
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {token_mac}").parse().unwrap(),
+    );
+    let (_ws_hdr, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    // 设备 Ext 增量拉取
+    let pull_ext: Value = client
+        .get(format!("{base}/api/v1/vault/sync?since_revision=0"))
+        .bearer_auth(&token_ext)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pull_ext["latest_revision"], 1);
+    let records: Vec<EncryptedRecord> = serde_json::from_value(pull_ext["records"].clone()).unwrap();
+    assert_eq!(records.len(), 1);
+    let dec: VaultItem = decrypt_vault_record(
+        &vault_key,
+        reg.bundle.user_id,
+        records[0].id,
+        records[0].record_scope,
+        &records[0].envelope,
+    )
+    .unwrap();
+    assert_eq!(dec.name, "GitHub");
+
+    // 8. 乐观并发冲突检测：Mac 与 Ext 同时以 expected_revision=1 更新同一记录
+    item.name = "GitHub-Mac-V2".into();
+    let env_mac2 = encrypt_vault_record(
+        &vault_key,
+        reg.bundle.user_id,
+        item.id,
+        RecordScope::Item,
+        &item,
+    )
+    .unwrap();
+    let push_mac2: Value = client
+        .post(format!("{base}/api/v1/vault/sync"))
+        .bearer_auth(&token_mac)
+        .json(&json!({
+            "changes": [SyncPushChange {
+                id: item.id,
+                record_scope: RecordScope::Item,
+                expected_revision: 1,
+                deleted: false,
+                envelope: env_mac2,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(push_mac2["new_revision"], 2);
+
+    item.name = "GitHub-Ext-Stale".into();
+    let env_ext2 = encrypt_vault_record(
+        &vault_key,
+        reg.bundle.user_id,
+        item.id,
+        RecordScope::Item,
+        &item,
+    )
+    .unwrap();
+    let push_ext_conflict: Value = client
+        .post(format!("{base}/api/v1/vault/sync"))
+        .bearer_auth(&token_ext)
+        .json(&json!({
+            "changes": [SyncPushChange {
+                id: item.id,
+                record_scope: RecordScope::Item,
+                expected_revision: 1,
+                deleted: false,
+                envelope: env_ext2,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(push_ext_conflict["accepted"].as_array().unwrap().is_empty());
+    let conflicts = push_ext_conflict["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["server_record"]["revision"], 2);
+    let server_latest: EncryptedRecord =
+        serde_json::from_value(conflicts[0]["server_record"].clone()).unwrap();
+    let dec_latest: VaultItem = decrypt_vault_record(
+        &vault_key,
+        reg.bundle.user_id,
+        server_latest.id,
+        server_latest.record_scope,
+        &server_latest.envelope,
+    )
+    .unwrap();
+    assert_eq!(dec_latest.name, "GitHub-Mac-V2");
+
+    // 9. 设备列表与踢出设备（先踢出 Ext，验证其立刻 401）
+    let dev_list: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token_mac)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dev_list["devices"].as_array().unwrap().len() >= 2);
+
+    let kick = client
+        .delete(format!("{base}/api/v1/devices/{dev_ext_id}"))
+        .bearer_auth(&token_mac)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kick.status(), 200);
+    let kicked_sync = client
+        .get(format!("{base}/api/v1/vault/sync?since_revision=0"))
+        .bearer_auth(&token_ext)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kicked_sync.status(), 401);
+
+    // 10. 改主密码前额外登录 Device C，改密后 Device C 被撤销、Mac 仍存活
+    let login_c: Value = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "auth_verifier": mat.auth_verifier,
+            "device_name": "Tablet C",
+            "platform": "mobile"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_c = login_c["access_token"].as_str().unwrap().to_string();
+
+    let rotated = rotate_master_password(
+        reg.bundle.user_id,
+        &vault_key,
+        mat.auth_verifier,
+        "Master#Pass2",
+        kdf.clone(),
+        policy,
+    )
+    .unwrap();
+    let rot_resp = client
+        .post(format!("{base}/api/v1/auth/rotate-password"))
+        .bearer_auth(&token_mac)
+        .json(&rotated)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_resp.status(), 200);
+
+    // 其他设备 Device C 立即失效
+    let kicked_c = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token_c)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kicked_c.status(), 401);
+
+    // Mac 当前会话仍存活（可访问）
+    let mac_still_ok = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&token_mac)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mac_still_ok.status(), 200);
+
+    // 接着通过恢复码重置为主密码 3
+    let (rec_auth, _) = derive_recovery_material(&reg.recovery_key_formatted).unwrap();
+    let chal: Value = client
+        .post(format!("{base}/api/v1/auth/recover/challenge"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "recovery_auth_verifier": rec_auth.to_base64url()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec_wrapped: CipherEnvelope =
+        serde_json::from_value(chal["recovery_wrapped_vault_key"].clone()).unwrap();
+    let (rec_payload, _) = recover_and_reset_password(
+        reg.bundle.user_id,
+        &reg.recovery_key_formatted,
+        &rec_wrapped,
+        "Master#Pass3",
+        kdf,
+        policy,
+    )
+    .unwrap();
+    let rec_complete = client
+        .post(format!("{base}/api/v1/auth/recover/complete"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "recovery_auth_verifier": rec_payload.recovery_auth_verifier,
+            "new_kdf": rec_payload.new_kdf,
+            "new_kdf_salt": rec_payload.new_kdf_salt,
+            "new_auth_verifier": rec_payload.new_auth_verifier,
+            "new_master_wrapped_vault_key": rec_payload.new_master_wrapped_vault_key
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec_complete.status(), 200);
+
+    // 恢复后连 Mac 旧会话也被撤销
+    let old_mac_resp = client
+        .get(format!("{base}/api/v1/vault/sync"))
+        .bearer_auth(&token_mac)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_mac_resp.status(), 401);
+
+    // 用新密码 3 登录并解密全部历史记录
+    let pre3: Value = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .json(&json!({ "email": "alice@example.com" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mat3 = derive_login_material(
+        "Master#Pass3",
+        pre3["kdf_salt"].as_str().unwrap(),
+        &serde_json::from_value::<KdfParams>(pre3["kdf"].clone()).unwrap(),
+        policy,
+    )
+    .unwrap();
+    let login3: Value = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "alice@example.com",
+            "auth_verifier": mat3.auth_verifier,
+            "device_name": "Recovered Device",
+            "platform": "cli"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vk3 = unwrap_vault_key_with_master(
+        reg.bundle.user_id,
+        &mat3.master_wrap_key,
+        &serde_json::from_value(login3["master_wrapped_vault_key"].clone()).unwrap(),
+    )
+    .unwrap();
+    let pull3: Value = client
+        .get(format!("{base}/api/v1/vault/sync?since_revision=0"))
+        .bearer_auth(login3["access_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recs3: Vec<EncryptedRecord> = serde_json::from_value(pull3["records"].clone()).unwrap();
+    assert_eq!(recs3.len(), 1);
+    let item3: VaultItem = decrypt_vault_record(
+        &vk3,
+        reg.bundle.user_id,
+        recs3[0].id,
+        recs3[0].record_scope,
+        &recs3[0].envelope,
+    )
+    .unwrap();
+    assert_eq!(item3.name, "GitHub-Mac-V2");
+
+    // 11. logout 后原 Access Token 立即失效
+    let token3 = login3["access_token"].as_str().unwrap();
+    let logout_resp = client
+        .post(format!("{base}/api/v1/auth/logout"))
+        .bearer_auth(token3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), 200);
+    let after_logout = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(token3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), 401);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn rate_limiter_triggers_429() {
+    let (base, _dir, handle) = spawn_test_server(3).await;
+    let client = reqwest::Client::new();
+
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("{base}/api/v1/auth/prelogin"))
+            .json(&json!({ "email": "limit@example.com" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    let blocked = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .json(&json!({ "email": "limit@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+    assert!(blocked.headers().contains_key("retry-after"));
+    let body: Value = blocked.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    handle.abort();
+}

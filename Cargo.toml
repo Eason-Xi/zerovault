@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zv-core",
+    "crates/zv-wasm",
+    "crates/zv-server",
+    "crates/zv-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zv-core = { path = "crates/zv-core" }
+
+# 密码学与内存安全
+argon2 = { version = "0.5", features = ["std"] }
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.8"
+getrandom = "0.2"
+
+# 编码与序列化
+base64 = "0.22"
+data-encoding = "2.6"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1.3"
+
+# 错误处理与工具库
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = "2.5"
+regex = "1.11"
+
+# WASM
+wasm-bindgen = "0.2"
+
+# 服务端（Axum / Tokio / SQLite）
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace", "set-header"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+jsonwebtoken = "9"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# CLI 与 HTTP 客户端
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rpassword = "7"
+directories = "5"
+
+# 测试工具
+tempfile = "3"
+tokio-tungstenite = "0.24"

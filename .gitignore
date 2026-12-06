@@ -1,0 +1,21 @@
+# Rust 构建产物
+/target
+**/*.rs.bk
+Cargo.lock
+
+# WASM 构建产出（由 scripts/build-wasm.sh 生成）
+packages/zv-wasm-pkg/
+
+# SQLite 与本地运行时文件
+*.db
+*.db-wal
+*.db-shm
+*.zvbak
+.env
+.env.*
+
+# 编辑器与操作系统文件
+.DS_Store
+.idea/
+.vscode/
+*.swp

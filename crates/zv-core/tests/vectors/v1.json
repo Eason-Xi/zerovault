@@ -1,0 +1,153 @@
+{
+  "hkdf": {
+    "expected_master_wrap_key_hex": "672acfbbab52cc76e2590148004517d9c89d88b1e63bdc5e84f5d39cfd82316a",
+    "expected_recovery_auth_key_hex": "e55b1e36891e81377ca88ad341d35b579c85ced2110973fbb36839603a1d9141",
+    "expected_recovery_wrap_key_hex": "d4e6274c1ed432ffa34844ce95108d59815407a42373485bd4fd0470feb4e890",
+    "expected_server_auth_key_hex": "b6b7c91d05d122c1778d5ef8f27c817e7ff5e7c26f044c5300d513e1b0089c6c",
+    "master_key_hex": "9d5dbd86b015c916f7c1b4ddfecfd4650bd133fe6503cfb18aefc7b0b0fb3c89",
+    "recovery_key_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  "kdf": {
+    "expected_master_key_hex": "9d5dbd86b015c916f7c1b4ddfecfd4650bd133fe6503cfb18aefc7b0b0fb3c89",
+    "params": {
+      "algorithm": "argon2id",
+      "m_cost_kib": 65536,
+      "p_cost": 1,
+      "t_cost": 3,
+      "version": 19
+    },
+    "password": "correct-horse-battery-staple",
+    "salt_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "recovery": {
+    "expected_formatted": "ZV1-M2GT5-8X4MP-KAFA5-9NANT-SBDEN-YRB3C-NKPJT-VDDXR-Q6XBQ-F5XQT-ZR9Q8",
+    "recovery_key_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  },
+  "totp_rfc6238": [
+    {
+      "algorithm": "sha1",
+      "digits": 8,
+      "expected": "94287082",
+      "period": 30,
+      "secret_ascii": "12345678901234567890",
+      "unix_secs": 59
+    },
+    {
+      "algorithm": "sha256",
+      "digits": 8,
+      "expected": "46119246",
+      "period": 30,
+      "secret_ascii": "12345678901234567890123456789012",
+      "unix_secs": 59
+    },
+    {
+      "algorithm": "sha512",
+      "digits": 8,
+      "expected": "90693936",
+      "period": 30,
+      "secret_ascii": "1234567890123456789012345678901234567890123456789012345678901234",
+      "unix_secs": 59
+    },
+    {
+      "algorithm": "sha1",
+      "digits": 8,
+      "expected": "07081804",
+      "period": 30,
+      "secret_ascii": "12345678901234567890",
+      "unix_secs": 1111111109
+    },
+    {
+      "algorithm": "sha256",
+      "digits": 8,
+      "expected": "68084774",
+      "period": 30,
+      "secret_ascii": "12345678901234567890123456789012",
+      "unix_secs": 1111111109
+    },
+    {
+      "algorithm": "sha512",
+      "digits": 8,
+      "expected": "25091201",
+      "period": 30,
+      "secret_ascii": "1234567890123456789012345678901234567890123456789012345678901234",
+      "unix_secs": 1111111109
+    },
+    {
+      "algorithm": "sha1",
+      "digits": 8,
+      "expected": "89005924",
+      "period": 30,
+      "secret_ascii": "12345678901234567890",
+      "unix_secs": 1234567890
+    },
+    {
+      "algorithm": "sha256",
+      "digits": 8,
+      "expected": "91819424",
+      "period": 30,
+      "secret_ascii": "12345678901234567890123456789012",
+      "unix_secs": 1234567890
+    },
+    {
+      "algorithm": "sha512",
+      "digits": 8,
+      "expected": "93441116",
+      "period": 30,
+      "secret_ascii": "1234567890123456789012345678901234567890123456789012345678901234",
+      "unix_secs": 1234567890
+    },
+    {
+      "algorithm": "sha1",
+      "digits": 8,
+      "expected": "69279037",
+      "period": 30,
+      "secret_ascii": "12345678901234567890",
+      "unix_secs": 2000000000
+    },
+    {
+      "algorithm": "sha256",
+      "digits": 8,
+      "expected": "90698825",
+      "period": 30,
+      "secret_ascii": "12345678901234567890123456789012",
+      "unix_secs": 2000000000
+    },
+    {
+      "algorithm": "sha512",
+      "digits": 8,
+      "expected": "38618901",
+      "period": 30,
+      "secret_ascii": "1234567890123456789012345678901234567890123456789012345678901234",
+      "unix_secs": 2000000000
+    }
+  ],
+  "vault_key_wrap": {
+    "expected_aad": "zv:v1|master-wrap|u:11111111-2222-4333-8444-555555555555|r:vault_key",
+    "expected_envelope": {
+      "alg": "xchacha20poly1305",
+      "ct": "JG0a30ngjcOikF3bNtOCWECPFZZgTsQ33UmMHkfpDwnqNaIfB4OXxzGLbb21QFFT",
+      "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZX",
+      "v": 1
+    },
+    "master_wrap_key_hex": "672acfbbab52cc76e2590148004517d9c89d88b1e63bdc5e84f5d39cfd82316a",
+    "nonce_hex": "404142434445464748494a4b4c4d4e4f5051525354555657",
+    "user_id": "11111111-2222-4333-8444-555555555555",
+    "vault_key_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+  },
+  "vault_record": {
+    "expected_aad": "zv:v1|record:item|u:11111111-2222-4333-8444-555555555555|r:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "expected_envelope": {
+      "alg": "xchacha20poly1305",
+      "ct": "kwU0T_Ed_uOQI9JmZula-1XAjmYMhqsDFAAD2E766eJNvAVoW5JZtHF0ew2BeWlntT0wpMXUhg",
+      "nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3",
+      "v": 1
+    },
+    "nonce_hex": "606162636465666768696a6b6c6d6e6f7071727374757677",
+    "plaintext": "{\"title\":\"GitHub\",\"secret\":\"token-xyz\"}",
+    "record_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "scope": "item",
+    "user_id": "11111111-2222-4333-8444-555555555555",
+    "vault_key_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+  },
+  "version": 1
+}
