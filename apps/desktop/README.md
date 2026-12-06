@@ -36,7 +36,7 @@ apps/desktop/
         ├── crypto.rs                  # zv-core 原生包装 + ZeroizeOnDrop + 黄金向量单测
         ├── storage.rs                 # rusqlite WAL 离线加密缓存 + 原子 0600 权限
         ├── clipboard.rs               # arboard 安全剪贴板 + SHA-256 比对定时清理
-        ├── keychain.rs                # keyring 系统钥匙串抽象与无环境优雅降级
+        ├── keychain.rs                # macOS 本机解锁指令与其他平台主密码回退
         ├── platform.rs                # http(s) 外链校验与原生保存/读取文件对话框
         ├── tray.rs                    # 系统托盘菜单（显示/锁定/同步/退出）
         └── shortcuts.rs               # 全局热键注册（CmdOrCtrl+Shift+L / CmdOrCtrl+Alt+V）
@@ -52,7 +52,7 @@ apps/desktop/
 - **防误清安全剪贴板**：复制敏感文本后仅在 Rust 内存驻留其 SHA-256 摘要，并在倒计时结束或锁定时进行常量时间比对——**仅当剪贴板内容仍等于上次写入值时才清空**，绝不误清用户后续复制的其他内容。
 - **系统托盘与关闭最小化**：点击窗口关闭按钮默认隐藏到系统托盘保持后台即时锁定能力；通过托盘菜单可执行“立即锁定密码库”（触发 `zv://lock` 事件与内存清零）、“立即同步”（`zv://sync`）或彻底退出。
 - **全局热键（支持优雅降级）**：默认尝试注册 `CmdOrCtrl+Shift+L`（立即锁定）与 `CmdOrCtrl+Alt+V`（唤醒主窗口）；若系统权限受限或键位被占用，自动降级而不崩溃。
-- **系统钥匙串桥接**：`KeychainService` 封装 macOS Keychain / Windows Credential Manager / Linux Secret Service，在无图形秘钥守护进程的 CI / 无头环境中优雅降级返回状态，永不阻塞启动。
+- **macOS 本机解锁**：指纹 ACL 和应用私有钥匙串分别保护 Touch ID 与 PIN。其他桌面平台继续使用主密码。
 - **严格最小权限与 CSP**：`capabilities/default.json` 未向 WebView 暴露任何宽泛 `fs` / `shell` 权限，所有外链打开强制校验证书为 `http://` 或 `https://`，CSP 禁用 `wasm-unsafe-eval` 与任意 `object-src`。
 
 ---
@@ -115,6 +115,13 @@ bun run tauri:dev
   # cargo tauri build --target universal-apple-darwin
   ```
 - **产物路径**：`apps/desktop/src-tauri/target/release/bundle/macos/ZeroVault.app` 与 `.../bundle/dmg/ZeroVault_*.dmg`。
+
+#### macOS 本机解锁
+
+- 首次连接可在登录页填写服务器地址。已有设备用主密码进入后，在「安全与设置中心」的「本机解锁」区域开启 Touch ID、设置 PIN，或分别关闭。试用服务可填写 `https://zerovault.aiwfg.cc`。
+- Touch ID 使用当前指纹集合绑定的系统钥匙串 ACL。PIN 使用同一 Mac 上的独立应用钥匙串项，每次尝试前持久记账，连续错误五次后可用主密码进设置重置。配额由应用和系统钥匙串协作执行。首次登录、新设备与过期设备会话仍走服务端登录。
+- 正式签名需提供 Apple 签名身份和授权该 App ID 的 macOS provisioning profile。配置签名 entitlements，使 `com.apple.application-identifier` 与实际签名 App ID 一致，后缀对应 `app.zerovault.desktop`。应用使用该 App ID 作为独立钥匙串访问组。用 `codesign -d --entitlements :- ZeroVault.app` 检查成品。临时签名包可试用主密码和同步，系统拒绝访问应用钥匙串时设置会显示签名授权提示。
+- 受保护的钥匙只驻留原生进程，WebView 在本机解锁后接收会话句柄。锁定清除该句柄和原生密钥。旧的快速解锁条目不会被读取或迁移，账户退出时尝试删除旧项。同步仍依赖现有设备会话。
 
 ### Windows（`.msi` / `.exe` NSIS）
 

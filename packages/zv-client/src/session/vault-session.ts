@@ -110,6 +110,7 @@ export interface VaultSessionOptions {
   defaultServerUrl?: string;
   fetchFn?: FetchLike;
   clipboardWriter?: ClipboardWriter;
+  clearNativeSession?: () => Promise<void>;
   webSocketFactory?: ConstructorParameters<typeof SyncEngine>[0]['webSocketFactory'];
 }
 
@@ -135,6 +136,11 @@ export class VaultSession {
   private serverUrl = '';
   private account: AccountMeta | null = null;
   private preferences: ClientPreferences = { ...DEFAULT_CLIENT_PREFERENCES };
+  private readonly clearNativeSession?: () => Promise<void>;
+  private nativeClear = Promise.resolve();
+  private unlockGeneration = 0;
+  private signingOut = false;
+  private nativeVaultHandle: string | null = null;
   private vaultKeyBytes: Uint8Array | null = null;
 
   private items: VaultItem[] = [];
@@ -148,6 +154,7 @@ export class VaultSession {
   constructor(options: VaultSessionOptions) {
     this.crypto = options.crypto;
     this.storage = options.storage;
+    this.clearNativeSession = options.clearNativeSession;
     this.defaultServerUrl = options.defaultServerUrl ?? '';
 
     this.api = new ApiClient({
@@ -210,6 +217,7 @@ export class VaultSession {
   }
 
   private getVaultKeyB64(): string | null {
+    if (this.nativeVaultHandle) return this.nativeVaultHandle;
     if (!this.vaultKeyBytes) return null;
     return bytesToBase64Url(this.vaultKeyBytes);
   }
@@ -220,6 +228,7 @@ export class VaultSession {
   }
 
   private clearVaultKeyMemory(): void {
+    this.nativeVaultHandle = null;
     if (this.vaultKeyBytes) {
       zeroizeBytes(this.vaultKeyBytes);
       this.vaultKeyBytes = null;
@@ -298,9 +307,12 @@ export class VaultSession {
 
   async setServerUrl(url: string): Promise<void> {
     const clean = url.trim().replace(/\/+$/, '');
+    if (this.clearNativeSession && this.account && clean !== this.account.serverUrl) {
+      await this.forceSignOut(null);
+    }
+    await this.storage.setServerUrl(clean);
     this.serverUrl = clean;
     this.api.setServerUrl(clean);
-    await this.storage.setServerUrl(clean);
     this.emit();
   }
 
@@ -428,11 +440,14 @@ export class VaultSession {
    * 锁屏状态使用主密码本地解封 VaultKey（支持完全离线解锁）
    */
   async unlock(masterPassword: string): Promise<void> {
-    const account = this.account ?? (await this.storage.getAccount());
+    const generation = ++this.unlockGeneration;
+    const account = this.account;
     if (!account) {
       throw new Error('当前无已登录账户');
     }
 
+    await this.nativeClear;
+    this.checkUnlock(generation, account);
     const mat = await this.crypto.deriveLoginKeys({
       masterPassword,
       kdfSalt: account.kdfSalt,
@@ -446,12 +461,46 @@ export class VaultSession {
       isRecovery: false,
     });
 
-    this.account = account;
+    this.checkUnlock(generation, account);
     this.setVaultKeyB64(unwrapped.vault_key_b64);
+    await this.finishUnlock(generation, account);
+  }
+
+  /** 桌面端本机认证返回仅供原生密码学调用的会话句柄。 */
+  async unlockWithNative(open: () => Promise<string>): Promise<void> {
+    const account = this.account;
+    if (!this.clearNativeSession || this.status !== 'locked' || !account) {
+      throw new Error('当前无法使用本机解锁');
+    }
+    const generation = ++this.unlockGeneration;
+    await this.nativeClear;
+    this.checkUnlock(generation, account);
+    const handle = await open();
+    this.checkUnlock(generation, account);
+    if (!handle.startsWith('native:')) throw new Error('本机解锁返回无效');
+    this.clearVaultKeyMemory();
+    this.nativeVaultHandle = handle;
+    await this.finishUnlock(generation, account);
+  }
+
+  private checkUnlock(generation: number, account: AccountMeta): void {
+    if (generation !== this.unlockGeneration || this.signingOut || this.status !== 'locked'
+        || this.account?.userId !== account.userId || this.account.deviceId !== account.deviceId
+        || this.serverUrl !== account.serverUrl) {
+      throw new Error('解锁期间会话已变化，请重新操作');
+    }
+  }
+
+  private async finishUnlock(generation: number, account: AccountMeta): Promise<void> {
+    try {
+      await this.reloadDecryptedCache(false);
+      this.checkUnlock(generation, account);
+    } catch (err) {
+      if (generation === this.unlockGeneration) await this.lock();
+      throw err;
+    }
     this.status = 'unlocked';
     this.sessionNotice = null;
-
-    await this.reloadDecryptedCache();
     this.syncEngine.startRealtime();
     this.resetIdleTimer();
     this.emit();
@@ -461,37 +510,52 @@ export class VaultSession {
     }
   }
 
+  private invalidateUnlock(): void {
+    ++this.unlockGeneration;
+    if (this.clearNativeSession) {
+      this.nativeClear = this.clearNativeSession().catch(() => {});
+    }
+  }
+
   /**
    * 锁定密码库：立即覆写内存密钥并清空明文条目、关闭 WS、清除剪贴板
    */
   async lock(): Promise<void> {
+    this.invalidateUnlock();
     this.clearIdleTimer();
     this.syncEngine.stopRealtime();
     this.clearVaultKeyMemory();
     this.items = [];
     this.folders = [];
     this.conflicts = [];
-    await this.clipboard.clearNow();
     if (this.account) {
       this.status = 'locked';
     } else {
       this.status = 'unauthenticated';
     }
     this.emit();
+    await this.clipboard.clearNow();
   }
 
   /**
    * 主动退出登录：先关闭实时通道防止竞态 4003 误报，再通知服务端吊销当前设备并清除全部本地缓存
    */
   async logout(): Promise<void> {
-    this.syncEngine.stopRealtime();
-    if (this.account) {
-      await this.api.logout().catch(() => {});
+    if (this.signingOut) return;
+    this.signingOut = true;
+    try {
+      await this.lock();
+      if (this.account) {
+        await this.api.logout().catch(() => {});
+      }
+      await this.forceSignOut(null);
+    } finally {
+      this.signingOut = false;
     }
-    await this.forceSignOut(null);
   }
 
   private async forceSignOut(notice: string | null): Promise<void> {
+    this.invalidateUnlock();
     this.clearIdleTimer();
     this.syncEngine.stopRealtime();
     this.clearVaultKeyMemory();
@@ -1090,7 +1154,8 @@ export class VaultSession {
     });
   }
 
-  private async reloadDecryptedCache(): Promise<void> {
+  private async reloadDecryptedCache(emit = true): Promise<void> {
+    const generation = this.unlockGeneration;
     const account = this.account;
     const vaultKeyB64 = this.getVaultKeyB64();
     if (!account || !vaultKeyB64) {
@@ -1149,10 +1214,11 @@ export class VaultSession {
       }
     }
 
+    if (generation !== this.unlockGeneration || this.getVaultKeyB64() !== vaultKeyB64) return;
     this.items = nextItems;
     this.folders = nextFolders;
     this.conflicts = nextConflicts;
-    this.emit();
+    if (emit) this.emit();
   }
 
   private async decryptConflict(

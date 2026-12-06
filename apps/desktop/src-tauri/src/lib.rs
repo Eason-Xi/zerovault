@@ -14,7 +14,6 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::clipboard::SecureClipboardService;
 use crate::crypto::SessionKeyGuard;
-use crate::keychain::KeychainService;
 use crate::shortcuts::ShortcutStatus;
 use crate::storage::LocalVaultStore;
 
@@ -22,7 +21,8 @@ pub struct AppState {
     pub store: LocalVaultStore,
     pub session_key: SessionKeyGuard,
     pub clipboard: SecureClipboardService,
-    pub keychain: KeychainService,
+    #[cfg(target_os = "macos")]
+    pub local_unlock_transition: Mutex<()>,
     pub shortcuts: Mutex<ShortcutStatus>,
     pub quitting: AtomicBool,
 }
@@ -53,7 +53,8 @@ pub fn run() {
                 store,
                 session_key: SessionKeyGuard::new(),
                 clipboard: SecureClipboardService::system(),
-                keychain: KeychainService::os_default(),
+                #[cfg(target_os = "macos")]
+                local_unlock_transition: Mutex::new(()),
                 shortcuts: Mutex::new(shortcuts_status),
                 quitting: AtomicBool::new(false),
             });
@@ -125,10 +126,10 @@ pub fn run() {
             // 原生剪贴板、系统钥匙串与平台桥接
             clipboard::desktop_clipboard_write,
             clipboard::desktop_clipboard_clear_if_matching,
-            keychain::keychain_status,
-            keychain::keychain_set_secret,
-            keychain::keychain_get_secret,
-            keychain::keychain_delete_secret,
+            keychain::local_unlock_status,
+            keychain::local_unlock_enable,
+            keychain::local_unlock_open,
+            keychain::local_unlock_disable,
             platform::desktop_get_device_info,
             platform::desktop_open_external_url,
             platform::desktop_save_text_file,
