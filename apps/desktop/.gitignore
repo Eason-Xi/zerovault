@@ -1,0 +1,28 @@
+# 前端依赖与构建产物
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+coverage/
+
+# Rust 构建产物与锁文件
+target/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/Cargo.lock
+Cargo.lock
+**/*.rs.bk
+
+# 本地运行时与敏感临时文件
+*.db
+*.db-wal
+*.db-shm
+*.zvbak
+.env
+.env.*
+
+# 系统与编辑器文件
+.DS_Store
+.idea/
+.vscode/
+*.swp
