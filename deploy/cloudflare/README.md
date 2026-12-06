@@ -8,7 +8,7 @@
 
 在本机通过访达前往安装目录，从权限为 0600 的 registration-code 文件读取邀请码。首次用浏览器选择「注册账号」，随后在其他设备打开同一 HTTPS 地址并登录同一账号。在本机更新邀请码文件后，重启 Axum 才会生效。邀请码、恢复码和测试账号凭据均应私下保管。
 
-公网明文 HTTP 的页面请求跳转至 HTTPS，明文 API 请求返回 403。认证、健康检查、WebSocket 和密库 API 保留 Cache-Control: no-store，带内容哈希的静态构建资源允许长时间缓存。WebSocket 使用 ZeroVault 现有首帧认证。当前部署的浏览器来源白名单仅放行站点自身。
+公网明文 HTTP 的页面请求跳转至 HTTPS，明文 API 请求返回 403。认证、健康检查、WebSocket 和密库 API 保留 Cache-Control: no-store，带内容哈希的静态构建资源允许长时间缓存。REST CORS 和 WebSocket 从 `ZV_CORS_ORIGINS` 读取同一份来源名单，对请求携带的 Origin 作精确匹配。试用站放行 `https://zerovault.aiwfg.cc` 和打包版 macOS 桌面应用的 `tauri://localhost`。WebSocket 继续使用 ZeroVault 首帧认证。
 
 ## 本地构建和安装
 
@@ -22,6 +22,13 @@ cargo build --locked --release --bin zv-server
 需要 Bun、Rust 和与 Cargo.lock 中 wasm-bindgen 版本匹配的 wasm-bindgen CLI（或 wasm-pack），以及 Go 和 cloudflared。构建后，将目标命名隧道令牌以 0600 权限放在私有安装目录下的 tunnel.token，再执行 python3 deploy/cloudflare/install-local.py。安装器为全新实例生成应用密钥、邀请码和 LaunchAgent，已有实例走升级流程。Cloudflare ingress 首条匹配 zerovault.aiwfg.cc 并转发至 http://127.0.0.1:17981，末条返回 404。DNS 为指向相应隧道的代理 CNAME。
 
 ## 停机、重启和升级
+
+接入打包版 macOS 桌面应用时，在已有实例的私有 `server.env` 中，向 `ZV_CORS_ORIGINS` 追加 `,tauri://localhost`，保留原列表和文件的 0600 权限。修改前记下原列表。执行以下命令令 Axum 优雅退出，由 LaunchAgent 自动拉起。回退时将同一行恢复为原列表（首次上线时为 `https://zerovault.aiwfg.cc`），再执行同一条重载命令并确认公网健康检查通过。
+
+~~~sh
+launchctl kill SIGINT "gui/$(id -u)/cc.aiwfg.zerovault.server"
+curl --fail --silent --show-error --retry 10 --retry-delay 1 https://zerovault.aiwfg.cc/health
+~~~
 
 停机从入口开始。以下命令也禁用后续登录自动启动，保留 SQLite 与私有配置。
 
@@ -51,6 +58,36 @@ curl --fail --silent --show-error https://zerovault.aiwfg.cc/health
 - 本地 main 和部署分支起点均为 9b1d45a。使用锁定依赖构建 Rust Release、WASM 与 Vite PWA，全工作区 TypeScript 检查通过；Rust 服务端 4 项测试、客户端 21 项测试通过。
 - 从同一 Cloudflare 公网 HTTPS 地址加载桌面与移动布局，并验证 manifest、Service Worker 和浏览器缓存边界。错误邀请码返回 403，正确邀请码注册返回 201。两个独立浏览器上下文各自完成 WSS 认证，A 写入合成笔记后，B 收到实时通知并自动解密原文。
 - 单独重启 Axum 并确认 PID 更换，使用第三个空存储浏览器上下文经原网址登录并再次解密该条目。另运行了改用邀请码的现有公网协议端到端脚本，验证分页同步、并发冲突、会话吊销、修改密码、恢复与主动登出。
-- 公网验证通过 Cloudflare 边缘完成，移动布局使用 Chromium 设备模拟。未在实体手机、异地网络或打包版桌面应用上验收，也未验证休眠后恢复。
+- 首次上线的公网验证通过 Cloudflare 边缘完成，移动布局使用 Chromium 设备模拟。实体手机、异地网络、打包版桌面应用以及休眠恢复未列入首次上线验收。
+
+### Item 8 桌面接入
+
+从公网请求首页和 `/health` 均返回 200。以下命令可复查注册、预登录和登录的预检。每个预检返回 200，只有前两个来源收到与请求来源一致的 `Access-Control-Allow-Origin`。
+
+~~~sh
+zv_url=https://zerovault.aiwfg.cc
+for zv_origin in "$zv_url" tauri://localhost https://example.invalid null tauri://localhost.invalid; do
+  for zv_endpoint in register prelogin login; do
+    printf '%s %s\n' "$zv_origin" "$zv_endpoint"
+    curl --silent --show-error --max-time 10 --dump-header - --output /dev/null \
+      -X OPTIONS "$zv_url/api/v1/auth/$zv_endpoint" \
+      -H "Origin: $zv_origin" -H "Access-Control-Request-Method: POST" \
+      -H "Access-Control-Request-Headers: content-type"
+  done
+done
+~~~
+
+用专用合成账户通过公网注册并验证携带 `tauri://localhost` 的登录、密库解封和 WSS 首帧认证。验证用的注册设备及协议客户端设备均已注销。
+
+向 `/api/v1/vault/ws` 发送 HTTP/1.1 WebSocket 升级请求，站点和桌面来源均返回 101，其余三个测试来源均返回 403（`ORIGIN_NOT_ALLOWED`）。以下请求只检查升级响应头，未发送认证首帧，连接会在等待认证超时后关闭。
+
+~~~sh
+curl --http1.1 --silent --max-time 12 --dump-header - --output /dev/null \
+  https://zerovault.aiwfg.cc/api/v1/vault/ws \
+  -H 'Origin: tauri://localhost' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $(openssl rand -base64 16)"
+~~~
+
+桌面与网页同步验收结束后，先登出两端并清除测试客户端的本地账户资料。若需从试用服务器移除合成账户，先备份数据库，再根据本机私有交接文件中的 UUID 与邮箱核对 `users` 中唯一对应行。使用启用了外键的 SQLite 事务，按该 UUID 删除 `used_refresh_tokens` 对应行，并按 UUID 和邮箱删除对应的 `users` 行。设备和密库记录随外键级联删除。提交前确认只删除了一条用户记录且 `PRAGMA foreign_key_check` 无结果。完成后删除交接文件及其临时目录。
 
 [Cloudflare Tunnel 部署文档](https://developers.cloudflare.com/tunnel/get-started/)
