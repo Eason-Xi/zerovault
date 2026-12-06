@@ -6,6 +6,9 @@ members = [
     "crates/zv-server",
     "crates/zv-cli",
 ]
+exclude = [
+    "apps/desktop/src-tauri",
+]
 
 [workspace.package]
 version = "0.1.0"

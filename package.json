@@ -12,9 +12,17 @@
     "dev:web": "bun run --filter @zerovault/web dev",
     "build:web": "bun run --filter @zerovault/web build",
     "preview:web": "bun run --filter @zerovault/web preview",
-    "typecheck": "bun run --filter @zerovault/client typecheck && bun run --filter @zerovault/ui typecheck && bun run --filter @zerovault/web typecheck",
-    "test": "bun test packages/zv-client/tests",
-    "test:e2e": "bun run packages/zv-client/tests/e2e-server.ts"
+    "dev:desktop": "bun run --filter @zerovault/desktop tauri:dev",
+    "build:desktop": "bun run --filter @zerovault/desktop build && cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "check:desktop": "bun run --filter @zerovault/desktop typecheck && cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "build:extension": "bun run --filter @zerovault/extension build",
+    "build:extension:firefox": "bun run --filter @zerovault/extension build:firefox",
+    "test:extension": "bun run --filter @zerovault/extension test",
+    "typecheck": "bun run --filter @zerovault/client typecheck && bun run --filter @zerovault/ui typecheck && bun run --filter @zerovault/web typecheck && bun run --filter @zerovault/desktop typecheck && bun run --filter @zerovault/extension typecheck",
+    "test": "bun test packages/zv-client/tests && bun run --filter @zerovault/extension test",
+    "test:e2e": "bun run packages/zv-client/tests/e2e-server.ts",
+    "build:all": "bun run build:wasm && bun run build:web && bun run build:desktop && bun run build:extension && bun run build:extension:firefox"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

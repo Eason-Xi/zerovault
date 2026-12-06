@@ -22,7 +22,8 @@ services:
       ZV_DB_PATH: "/data/zerovault.db"
       ZV_JWT_SECRET: ${ZV_JWT_SECRET:?请设置至少32字节的 ZV_JWT_SECRET}
       ZV_PRELOGIN_PEPPER: ${ZV_PRELOGIN_PEPPER:?请设置至少32字节的 ZV_PRELOGIN_PEPPER}
-      # 逗号分隔允许的 Web PWA / Tauri / 浏览器扩展来源（生产默认留空，按需显式指定）
+      # 逗号分隔允许的跨域 Origin（生产默认留空，按需显式指定，绝不使用通配符 *）
+      # 本地/跨端参考示例：http://localhost:5173,http://localhost:1420,tauri://localhost,http://tauri.localhost,chrome-extension://<your-extension-id>
       ZV_CORS_ORIGINS: ${ZV_CORS_ORIGINS:-}
       # 可选：前置反向代理的 CIDR 网段（如 172.16.0.0/12,127.0.0.1/32）
       ZV_TRUSTED_PROXIES: ${ZV_TRUSTED_PROXIES:-}
