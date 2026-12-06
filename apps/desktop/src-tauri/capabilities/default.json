@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "ZeroVault 桌面端最小权限集：仅开放事件通信与主窗口基础控制，禁止宽泛 FS/Shell 权限",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-unminimize",
+    "core:window:allow-hide",
+    "core:window:allow-is-visible"
+  ]
+}
