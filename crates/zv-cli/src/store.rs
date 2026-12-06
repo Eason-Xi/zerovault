@@ -1,9 +1,13 @@
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 use zv_core::crypto::{CipherEnvelope, KdfParams};
@@ -87,6 +91,74 @@ pub fn set_file_permissions_0600(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 原子写文件并锁定 `0600` 权限，同时拒绝符号链接，避免创建与授权之间的权限竞态
+pub fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("拒绝向符号链接路径写入敏感文件: {}", path.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_name = format!(".zv-tmp-{}-{:016x}", std::process::id(), OsRng.next_u64());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res: Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    set_file_permissions_0600(path)?;
+    Ok(())
+}
+
+fn db_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// 收敛 SQLite 主库及 `-wal`/`-shm` 附属文件权限为 `0600`
+pub fn enforce_db_sidecar_permissions(db_path: &Path) -> Result<()> {
+    set_file_permissions_0600(db_path)?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db_sidecar_path(db_path, suffix);
+        if fs::symlink_metadata(&sidecar).is_ok() {
+            set_file_permissions_0600(&sidecar)?;
+        }
+    }
+    Ok(())
+}
+
 /// CLI 本地加密缓存与离线队列存储（SQLite，仅存密文信封）
 pub struct LocalStore {
     conn: Connection,
@@ -95,6 +167,25 @@ pub struct LocalStore {
 impl LocalStore {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db_path = data_dir.join("vault.db");
+        match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("拒绝打开符号链接数据库文件: {}", db_path.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let _ = opts.open(&db_path)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+
         let conn = Connection::open(&db_path)?;
         set_file_permissions_0600(&db_path)?;
 
@@ -136,6 +227,7 @@ impl LocalStore {
             ",
         )?;
 
+        enforce_db_sidecar_permissions(&db_path)?;
         Ok(Self { conn })
     }
 
@@ -164,11 +256,23 @@ impl LocalStore {
         Ok(self.load_account()?.map(|a| a.server_url))
     }
 
-    pub fn save_account(&mut self, acc: &AccountRow) -> Result<()> {
+    pub fn save_account(&mut self, acc: &AccountRow, clear_local_records: bool) -> Result<()> {
         let kdf_json = serde_json::to_string(&acc.kdf)?;
         let wrap_json = serde_json::to_string(&acc.master_wrapped_vault_key)?;
-        self.set_server_url(&acc.server_url)?;
-        self.conn.execute(
+        let clean_server = acc.server_url.trim().trim_end_matches('/').to_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if clear_local_records {
+            tx.execute("DELETE FROM local_records", [])?;
+        }
+        tx.execute(
+            "INSERT INTO config (key, value) VALUES ('server_url', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&clean_server],
+        )?;
+        tx.execute(
             "INSERT INTO account (
                 id, server_url, user_id, email, device_id, kdf_json, kdf_salt,
                 master_wrapped_vault_key_json, access_token, refresh_token, last_synced_revision
@@ -185,7 +289,7 @@ impl LocalStore {
                 refresh_token = excluded.refresh_token,
                 last_synced_revision = excluded.last_synced_revision",
             params![
-                acc.server_url.trim_end_matches('/'),
+                clean_server,
                 acc.user_id.to_string(),
                 acc.email,
                 acc.device_id.to_string(),
@@ -197,6 +301,7 @@ impl LocalStore {
                 acc.last_synced_revision
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -334,6 +439,15 @@ impl LocalStore {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    pub fn count_dirty_records(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM local_records WHERE dirty = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn list_dirty_records(&self) -> Result<Vec<LocalRecordRow>> {

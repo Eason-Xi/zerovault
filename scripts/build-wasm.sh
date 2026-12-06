@@ -42,6 +42,26 @@ if command -v wasm-bindgen >/dev/null 2>&1; then
     --target web \
     --out-dir "${OUT_DIR}" \
     "${ROOT_DIR}/target/wasm32-unknown-unknown/release/zv_wasm.wasm"
+  if [[ ! -f "${OUT_DIR}/package.json" ]]; then
+    cat > "${OUT_DIR}/package.json" <<'EOF'
+{
+  "name": "zv-wasm",
+  "version": "0.1.0",
+  "type": "module",
+  "files": [
+    "zv_wasm_bg.wasm",
+    "zv_wasm.js",
+    "zv_wasm_bg.wasm.d.ts",
+    "zv_wasm.d.ts"
+  ],
+  "module": "zv_wasm.js",
+  "types": "zv_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
+EOF
+  fi
   echo "[zv-wasm] 构建完成，输出目录: ${OUT_DIR}"
   exit 0
 fi

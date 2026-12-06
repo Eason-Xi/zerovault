@@ -160,6 +160,9 @@ fn parse_card_expiry(exp_month: Option<&str>, exp_year: Option<&str>) -> Option<
     if raw_year.len() == 2 && (0..=99).contains(&y) {
         y += 2000;
     }
+    if !(1900..=9999).contains(&y) {
+        return None;
+    }
     Some((y, m))
 }
 
@@ -172,7 +175,8 @@ pub fn audit_vault(items: &[VaultItem], current_year: i32, current_month: u32) -
     let mut expired_cards = Vec::new();
     let mut expiring_soon_cards = Vec::new();
 
-    let current_ym = current_year * 12 + (current_month as i32);
+    let safe_month = current_month.clamp(1, 12) as i32;
+    let current_ym = current_year.saturating_mul(12).saturating_add(safe_month);
 
     for item in items {
         if item.deleted_at.is_some() {
@@ -215,7 +219,7 @@ pub fn audit_vault(items: &[VaultItem], current_year: i32, current_month: u32) -
                 ..
             } => {
                 if let Some((y, m)) = parse_card_expiry(exp_month.as_deref(), exp_year.as_deref()) {
-                    let card_ym = y * 12 + (m as i32);
+                    let card_ym = y.saturating_mul(12).saturating_add(m as i32);
                     let finding = CardExpiryFinding {
                         item_id: item.id,
                         item_name: item.name.clone(),
@@ -224,7 +228,7 @@ pub fn audit_vault(items: &[VaultItem], current_year: i32, current_month: u32) -
                     };
                     if card_ym < current_ym {
                         expired_cards.push(finding);
-                    } else if card_ym <= current_ym + 3 {
+                    } else if card_ym <= current_ym.saturating_add(3) {
                         expiring_soon_cards.push(finding);
                     }
                 }
@@ -249,14 +253,19 @@ pub fn audit_vault(items: &[VaultItem], current_year: i32, current_month: u32) -
     reused_groups.sort_by_key(|a| std::cmp::Reverse(a.count));
 
     let mut penalty: i32 = 0;
-    penalty += (weak_passwords.len() as i32) * 12;
+    let weak_pen = i32::try_from(weak_passwords.len()).unwrap_or(i32::MAX).saturating_mul(12);
+    penalty = penalty.saturating_add(weak_pen);
     for group in &reused_groups {
-        penalty += ((group.count.saturating_sub(1)) as i32) * 10;
+        let reuse_pen = i32::try_from(group.count.saturating_sub(1))
+            .unwrap_or(i32::MAX)
+            .saturating_mul(10);
+        penalty = penalty.saturating_add(reuse_pen);
     }
-    penalty += (expired_cards.len() as i32) * 8;
-    penalty += (expiring_soon_cards.len() as i32) * 3;
+    let exp_pen = i32::try_from(expired_cards.len()).unwrap_or(i32::MAX).saturating_mul(8);
+    let soon_pen = i32::try_from(expiring_soon_cards.len()).unwrap_or(i32::MAX).saturating_mul(3);
+    penalty = penalty.saturating_add(exp_pen).saturating_add(soon_pen);
 
-    let score = (100 - penalty).clamp(0, 100) as u8;
+    let score = 100_i32.saturating_sub(penalty).clamp(0, 100) as u8;
 
     AuditReport {
         total_active_items,

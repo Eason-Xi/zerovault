@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
@@ -273,9 +273,34 @@ async fn full_sync_auth_ws_conflict_recovery_and_device_management() {
     let token_ext = login_b["access_token"].as_str().unwrap().to_string();
     let dev_ext_id: Uuid = serde_json::from_value(login_b["device_id"].clone()).unwrap();
 
-    // 6. WebSocket 实时订阅（使用 ?token= 查询参数连接 Chrome Ext）
-    let ws_url = format!("{}/api/v1/vault/ws?token={token_ext}", base.replace("http://", "ws://"));
+    // 6. WebSocket 拒绝 ?token= 查询参数，改为首帧 JSON 认证
+    let bad_query_ws = client
+        .get(format!("{base}/api/v1/vault/ws?token={token_ext}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_query_ws.status(), 400);
+    let bad_query_body: Value = bad_query_ws.json().await.unwrap();
+    assert_eq!(bad_query_body["error"]["code"], "QUERY_TOKEN_FORBIDDEN");
+
+    let ws_url = format!("{}/api/v1/vault/ws", base.replace("http://", "ws://"));
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
+    ws_stream
+        .send(WsMessage::Text(
+            json!({ "type": "auth", "access_token": token_ext }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let auth_ack = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(ack_txt) = auth_ack else {
+        panic!("期望 auth_ok 文本帧");
+    };
+    let ack_json: Value = serde_json::from_str(&ack_txt).unwrap();
+    assert_eq!(ack_json["type"], "auth_ok");
 
     // 7. 设备 MacBook Push 一条加密条目 -> WebSocket 立刻收到通知 -> 设备 Ext 增量拉取并解密
     let mut item = VaultItem::new(
@@ -673,6 +698,322 @@ async fn rate_limiter_triggers_429() {
     assert!(blocked.headers().contains_key("retry-after"));
     let body: Value = blocked.json().await.unwrap();
     assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn audit_regressions_oracle_ws_revoke_errors_quota_pagination_and_permissions() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reg_audit.db");
+    let mut cfg = ServerConfig::for_test(db_path.to_str().unwrap(), 100);
+    cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    let state = AppState::with_sqlite(cfg).await.unwrap();
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // AUD-09: 检查数据库及 -wal/-shm 权限为 0600
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600);
+    }
+
+    // 注册账号
+    let kdf = KdfParams::default_test_fast();
+    let policy = KdfPolicy::TestFast;
+    let reg = prepare_registration("oracle@example.com", "Master#Pass1", kdf.clone(), policy).unwrap();
+    let reg_res = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({
+            "user_id": reg.bundle.user_id,
+            "email": reg.bundle.email,
+            "kdf": reg.bundle.kdf,
+            "kdf_salt": reg.bundle.kdf_salt,
+            "auth_verifier": reg.bundle.auth_verifier,
+            "recovery_auth_verifier": reg.bundle.recovery_auth_verifier,
+            "master_wrapped_vault_key": reg.bundle.master_wrapped_vault_key,
+            "recovery_wrapped_vault_key": reg.bundle.recovery_wrapped_vault_key,
+            "device_name": "Dev1",
+            "platform": "web"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_res.status(), 201);
+    let sess1: Value = reg_res.json().await.unwrap();
+    let token1 = sess1["access_token"].as_str().unwrap().to_string();
+    let dev1_id = sess1["device_id"].as_str().unwrap().to_string();
+
+    // AUD-02: 已注册 vs 未注册邮箱传非法 verifier 必须一律返回 400 INVALID_VERIFIER
+    for mail in ["oracle@example.com", "nonexistent@example.com"] {
+        let r = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&json!({ "email": mail, "auth_verifier": "bad" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(b["error"]["code"], "INVALID_VERIFIER");
+
+        let rc = client
+            .post(format!("{base}/api/v1/auth/recover/challenge"))
+            .json(&json!({ "email": mail, "recovery_auth_verifier": "bad" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rc.status(), 400);
+        let rcb: Value = rc.json().await.unwrap();
+        assert_eq!(rcb["error"]["code"], "INVALID_VERIFIER");
+    }
+
+    // AUD-17: 非业务错误（JSON 解析失败、404、405、413、WS 畸形 Auth 头）全部返回规范 JSON
+    let bad_json = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .header("Content-Type", "application/json")
+        .body("{not-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), 400);
+    assert_eq!(bad_json.json::<Value>().await.unwrap()["error"]["code"], "INVALID_JSON");
+
+    let not_found = client.get(format!("{base}/api/v1/unknown-route")).send().await.unwrap();
+    assert_eq!(not_found.status(), 404);
+    assert_eq!(not_found.json::<Value>().await.unwrap()["error"]["code"], "NOT_FOUND");
+
+    let method_err = client.get(format!("{base}/api/v1/auth/login")).send().await.unwrap();
+    assert_eq!(method_err.status(), 405);
+    assert_eq!(method_err.json::<Value>().await.unwrap()["error"]["code"], "METHOD_NOT_ALLOWED");
+
+    let too_big = client
+        .post(format!("{base}/api/v1/vault/sync"))
+        .bearer_auth(&token1)
+        .header("Content-Type", "application/json")
+        .body(vec![b'a'; 5 * 1024 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), 413);
+    assert_eq!(too_big.json::<Value>().await.unwrap()["error"]["code"], "PAYLOAD_TOO_LARGE");
+
+    let ws_bad_hdr = client
+        .get(format!("{base}/api/v1/vault/ws"))
+        .header("Authorization", "Basic abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_bad_hdr.status(), 401);
+    assert_eq!(
+        ws_bad_hdr.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_AUTH_HEADER"
+    );
+
+    // AUD-04: WS 首帧发送无效 token 收到 auth_error 后立即关闭
+    let ws_url = format!("{}/api/v1/vault/ws", base.replace("http://", "ws://"));
+    let (mut bad_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    bad_ws
+        .send(WsMessage::Text(
+            json!({ "type": "auth", "access_token": "invalid.jwt.token" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let err_msg = tokio::time::timeout(Duration::from_secs(2), bad_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(err_txt) = err_msg else {
+        panic!("expected auth_error text frame");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&err_txt).unwrap()["type"], "auth_error");
+    let close_msg = tokio::time::timeout(Duration::from_secs(2), bad_ws.next())
+        .await
+        .unwrap();
+    assert!(matches!(close_msg, Some(Ok(WsMessage::Close(_))) | None));
+
+    // AUD-03: 踢出设备立即主动断开活跃 WebSocket 连接
+    let (mut live_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    live_ws
+        .send(WsMessage::Text(
+            json!({ "type": "auth", "access_token": token1 }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let ack = tokio::time::timeout(Duration::from_secs(2), live_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ack, WsMessage::Text(_)));
+
+    // 另一设备登录并踢出 dev1
+    let mat = derive_login_material("Master#Pass1", &reg.bundle.kdf_salt, &kdf, policy).unwrap();
+    let login2: Value = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "oracle@example.com",
+            "auth_verifier": mat.auth_verifier,
+            "device_name": "AdminDev",
+            "platform": "cli"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token2 = login2["access_token"].as_str().unwrap().to_string();
+
+    let kick = client
+        .delete(format!("{base}/api/v1/devices/{dev1_id}"))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kick.status(), 200);
+
+    let ws_closed = tokio::time::timeout(Duration::from_secs(3), live_ws.next())
+        .await
+        .expect("踢出设备后活跃 WebSocket 必须立刻断开");
+    match ws_closed {
+        Some(Ok(WsMessage::Close(Some(cf)))) => {
+            assert_eq!(u16::from(cf.code), 4003);
+        }
+        other => panic!("期望收到 CloseFrame(4003)，实际为 {other:?}"),
+    }
+
+    // AUD-14: wrapped_vault_key 非 48B 密文被拒绝；pull_sync 支持 limit 分页与 has_more
+    let mut bad_reg_wrap = reg.bundle.master_wrapped_vault_key.clone();
+    bad_reg_wrap.ct = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    let bad_reg_resp = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({
+            "user_id": Uuid::new_v4(),
+            "email": "badwrap@example.com",
+            "kdf": kdf,
+            "kdf_salt": reg.bundle.kdf_salt,
+            "auth_verifier": reg.bundle.auth_verifier,
+            "recovery_auth_verifier": reg.bundle.recovery_auth_verifier,
+            "master_wrapped_vault_key": bad_reg_wrap,
+            "recovery_wrapped_vault_key": reg.bundle.recovery_wrapped_vault_key,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_reg_resp.status(), 400);
+    assert_eq!(
+        bad_reg_resp.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_ENVELOPE"
+    );
+
+    // 推送 3 条记录测试 limit=2 分页
+    let mut changes = Vec::new();
+    for idx in 0..3 {
+        let item = VaultItem::new(format!("Item-{idx}"), ItemData::SecureNote { content: "x".into() }, Utc::now());
+        let env = encrypt_vault_record(&reg.vault_key, reg.bundle.user_id, item.id, RecordScope::Item, &item).unwrap();
+        changes.push(SyncPushChange {
+            id: item.id,
+            record_scope: RecordScope::Item,
+            expected_revision: 0,
+            deleted: false,
+            envelope: env,
+        });
+    }
+    let push_res = client
+        .post(format!("{base}/api/v1/vault/sync"))
+        .bearer_auth(&token2)
+        .json(&json!({ "changes": changes }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push_res.status(), 200);
+
+    let page1: Value = client
+        .get(format!("{base}/api/v1/vault/sync?since_revision=0&limit=2"))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["records"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["has_more"], Value::Bool(true));
+
+    let last_rev_p1 = page1["records"][1]["revision"].as_i64().unwrap();
+    let page2: Value = client
+        .get(format!("{base}/api/v1/vault/sync?since_revision={last_rev_p1}&limit=2"))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["records"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["has_more"], Value::Bool(false));
+
+    // AUD-16: rotate-password 新凭证与恢复凭证相同必须拒绝
+    let rot_same = rotate_master_password(
+        reg.bundle.user_id,
+        &reg.vault_key,
+        mat.auth_verifier,
+        "Master#Pass2",
+        kdf,
+        policy,
+    )
+    .unwrap();
+    let same_rec_resp = client
+        .post(format!("{base}/api/v1/auth/rotate-password"))
+        .bearer_auth(&token2)
+        .json(&json!({
+            "old_auth_verifier": rot_same.old_auth_verifier,
+            "new_kdf": rot_same.new_kdf,
+            "new_kdf_salt": rot_same.new_kdf_salt,
+            "new_auth_verifier": reg.bundle.recovery_auth_verifier,
+            "new_master_wrapped_vault_key": rot_same.new_master_wrapped_vault_key
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_rec_resp.status(), 400);
+    assert_eq!(
+        same_rec_resp.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_VERIFIER"
+    );
+
+    // AUD-15: 可信代理 X-Forwarded-For 按真实客户 IP 独立隔离限流，不共享反代 IP 桶
+    let xff_a = client
+        .post(format!("{base}/api/v1/auth/prelogin"))
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&json!({ "email": "xff-a@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xff_a.status(), 200);
+
+    // AUD-05: RateLimiter 硬上限淘汰验证
+    let bounded = zv_server::ratelimit::RateLimiter::with_capacity(5, 16);
+    for i in 0..100 {
+        assert!(bounded.check_key(&format!("k-{i}")).is_ok());
+    }
+    assert!(bounded.active_bucket_count() <= 16);
 
     handle.abort();
 }

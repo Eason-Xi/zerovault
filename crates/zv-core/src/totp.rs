@@ -2,11 +2,12 @@ use std::fmt;
 
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Result, ZvError};
 
@@ -33,11 +34,12 @@ impl fmt::Display for TotpAlgorithm {
     }
 }
 
-/// TOTP 配置参数
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// TOTP 配置参数（退出作用域自动零化密钥，Debug 输出脱敏）
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct TotpConfig {
     pub secret_b32: String,
     #[serde(default)]
+    #[zeroize(skip)]
     pub algorithm: TotpAlgorithm,
     #[serde(default = "default_digits")]
     pub digits: u32,
@@ -49,12 +51,34 @@ pub struct TotpConfig {
     pub account_name: Option<String>,
 }
 
+impl fmt::Debug for TotpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpConfig")
+            .field("secret_b32", &"[REDACTED]")
+            .field("algorithm", &self.algorithm)
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .field("issuer", &self.issuer)
+            .field("account_name", &self.account_name)
+            .finish()
+    }
+}
+
 fn default_digits() -> u32 {
     6
 }
 
 fn default_period() -> u64 {
     30
+}
+
+fn clean_base32_secret(raw: &str) -> Zeroizing<String> {
+    Zeroizing::new(
+        raw.chars()
+            .filter(|c| !c.is_whitespace() && *c != '=')
+            .map(|c| c.to_ascii_uppercase())
+            .collect(),
+    )
 }
 
 impl TotpConfig {
@@ -73,12 +97,7 @@ impl TotpConfig {
             )));
         }
 
-        let cleaned: String = self
-            .secret_b32
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '=')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
+        let cleaned = clean_base32_secret(&self.secret_b32);
         if cleaned.is_empty() {
             return Err(ZvError::InvalidTotp("TOTP secret 不能为空".into()));
         }
@@ -102,27 +121,32 @@ pub struct TotpCode {
     pub counter: u64,
 }
 
-fn hmac_digest(alg: TotpAlgorithm, secret: &[u8], counter_be: &[u8; 8]) -> Result<Vec<u8>> {
-    match alg {
+fn hmac_digest(
+    alg: TotpAlgorithm,
+    secret: &[u8],
+    counter_be: &[u8; 8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let bytes = match alg {
         TotpAlgorithm::Sha1 => {
             let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(secret)
                 .map_err(|e| ZvError::InvalidTotp(format!("HMAC-SHA1 初始化失败: {e}")))?;
             mac.update(counter_be);
-            Ok(mac.finalize().into_bytes().to_vec())
+            mac.finalize().into_bytes().to_vec()
         }
         TotpAlgorithm::Sha256 => {
             let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret)
                 .map_err(|e| ZvError::InvalidTotp(format!("HMAC-SHA256 初始化失败: {e}")))?;
             mac.update(counter_be);
-            Ok(mac.finalize().into_bytes().to_vec())
+            mac.finalize().into_bytes().to_vec()
         }
         TotpAlgorithm::Sha512 => {
             let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(secret)
                 .map_err(|e| ZvError::InvalidTotp(format!("HMAC-SHA512 初始化失败: {e}")))?;
             mac.update(counter_be);
-            Ok(mac.finalize().into_bytes().to_vec())
+            mac.finalize().into_bytes().to_vec()
         }
-    }
+    };
+    Ok(Zeroizing::new(bytes))
 }
 
 /// 在指定 Unix 秒时间戳下计算 TOTP（RFC 4226 / RFC 6238）
@@ -161,7 +185,7 @@ pub fn generate_totp(config: &TotpConfig) -> Result<TotpCode> {
     generate_totp_at(config, now as u64)
 }
 
-/// 解析 `otpauth://totp/...` URI
+/// 解析 `otpauth://totp/...` URI（严格使用 RFC 3986 path percent-decoding，保留 `+` 与 `&`）
 pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
     let parsed = Url::parse(uri.trim())
         .map_err(|e| ZvError::InvalidTotp(format!("otpauth URI 解析失败: {e}")))?;
@@ -174,10 +198,10 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
     }
 
     let raw_label = parsed.path().trim_start_matches('/');
-    let decoded_label = url::form_urlencoded::parse(format!("v={raw_label}").as_bytes())
-        .find(|(k, _)| k == "v")
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| raw_label.to_string());
+    let decoded_label = percent_decode_str(raw_label)
+        .decode_utf8()
+        .map_err(|e| ZvError::InvalidTotp(format!("otpauth label UTF-8 解码失败: {e}")))?
+        .into_owned();
 
     let (label_issuer, account_name) = if let Some((iss, acc)) = decoded_label.split_once(':') {
         let iss = iss.trim();
@@ -191,7 +215,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
         (None, (!acc.is_empty()).then(|| acc.to_string()))
     };
 
-    let mut secret_b32: Option<String> = None;
+    let mut secret_b32: Option<Zeroizing<String>> = None;
     let mut query_issuer: Option<String> = None;
     let mut algorithm = TotpAlgorithm::Sha1;
     let mut digits = 6_u32;
@@ -200,13 +224,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
     for (key, value) in parsed.query_pairs() {
         match key.to_ascii_lowercase().as_str() {
             "secret" => {
-                secret_b32 = Some(
-                    value
-                        .chars()
-                        .filter(|c| !c.is_whitespace() && *c != '=')
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect(),
-                );
+                secret_b32 = Some(clean_base32_secret(&value));
             }
             "issuer" => {
                 let trimmed = value.trim();
@@ -242,7 +260,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
         secret_b32.ok_or_else(|| ZvError::InvalidTotp("otpauth URI 缺少 secret 参数".into()))?;
 
     let config = TotpConfig {
-        secret_b32,
+        secret_b32: secret_b32.as_str().to_string(),
         algorithm,
         digits,
         period,
@@ -259,13 +277,9 @@ pub fn parse_totp_input(input: &str) -> Result<TotpConfig> {
     if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
         parse_otpauth_uri(trimmed)
     } else {
-        let cleaned: String = trimmed
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '=')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
+        let cleaned = clean_base32_secret(trimmed);
         let config = TotpConfig {
-            secret_b32: cleaned,
+            secret_b32: cleaned.as_str().to_string(),
             algorithm: TotpAlgorithm::Sha1,
             digits: 6,
             period: 30,
@@ -280,10 +294,15 @@ pub fn parse_totp_input(input: &str) -> Result<TotpConfig> {
 /// 将 TotpConfig 序列化为标准 `otpauth://totp/...` URI
 pub fn to_otpauth_uri(config: &TotpConfig) -> Result<String> {
     let _ = config.decode_secret()?;
+    let cleaned_secret = clean_base32_secret(&config.secret_b32);
     let label = match (&config.issuer, &config.account_name) {
-        (Some(iss), Some(acc)) => format!("{iss}:{acc}"),
-        (None, Some(acc)) => acc.clone(),
-        (Some(iss), None) => iss.clone(),
+        (Some(iss), Some(acc)) => format!(
+            "{}:{}",
+            utf8_percent_encode(iss, NON_ALPHANUMERIC),
+            utf8_percent_encode(acc, NON_ALPHANUMERIC)
+        ),
+        (None, Some(acc)) => utf8_percent_encode(acc, NON_ALPHANUMERIC).to_string(),
+        (Some(iss), None) => utf8_percent_encode(iss, NON_ALPHANUMERIC).to_string(),
         (None, None) => "ZeroVault".to_string(),
     };
 
@@ -293,7 +312,7 @@ pub fn to_otpauth_uri(config: &TotpConfig) -> Result<String> {
 
     {
         let mut qp = url.query_pairs_mut();
-        qp.append_pair("secret", &config.secret_b32.to_ascii_uppercase());
+        qp.append_pair("secret", &cleaned_secret);
         if let Some(issuer) = &config.issuer {
             if !issuer.is_empty() {
                 qp.append_pair("issuer", issuer);

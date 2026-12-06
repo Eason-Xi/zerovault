@@ -17,14 +17,22 @@ async fn main() -> Result<()> {
     let mut store = LocalStore::open(&data_dir)?;
 
     match cli.command {
-        Commands::Init(args) => commands::auth::cmd_init(&store, args),
-        Commands::Register(args) => commands::auth::cmd_register(&mut store, args).await,
-        Commands::Login(args) => commands::auth::cmd_login(&mut store, args).await,
-        Commands::Logout => commands::auth::cmd_logout(&store, &data_dir).await,
+        Commands::Init(args) => commands::auth::cmd_init(&store, args, cli.allow_insecure_http),
+        Commands::Register(args) => {
+            commands::auth::cmd_register(&mut store, &data_dir, args, cli.allow_insecure_http).await
+        }
+        Commands::Login(args) => {
+            commands::auth::cmd_login(&mut store, &data_dir, args, cli.allow_insecure_http).await
+        }
+        Commands::Logout => {
+            commands::auth::cmd_logout(&store, &data_dir, cli.allow_insecure_http).await
+        }
         Commands::Status(args) => commands::auth::cmd_status(&store, &data_dir, args),
         Commands::Unlock(args) => commands::auth::cmd_unlock(&store, &data_dir, args),
         Commands::Lock => commands::auth::cmd_lock(&data_dir),
-        Commands::Sync(args) => commands::sync::cmd_sync(&mut store, &data_dir, args).await,
+        Commands::Sync(args) => {
+            commands::sync::cmd_sync(&mut store, &data_dir, args, cli.allow_insecure_http).await
+        }
         Commands::List(args) => commands::vault::cmd_list(&store, &data_dir, args),
         Commands::Search(args) => commands::vault::cmd_search(&store, &data_dir, args),
         Commands::Get(args) => commands::vault::cmd_get(&store, &data_dir, args),
@@ -40,6 +48,8 @@ async fn main() -> Result<()> {
         Commands::Env(env_cmd) => match env_cmd.sub {
             EnvSubcommand::Run(args) => commands::tools::cmd_env_run(&store, &data_dir, args),
         },
-        Commands::Recover(args) => commands::auth::cmd_recover(&store, &data_dir, args).await,
+        Commands::Recover(args) => {
+            commands::auth::cmd_recover(&store, &data_dir, args, cli.allow_insecure_http).await
+        }
     }
 }

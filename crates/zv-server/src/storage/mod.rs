@@ -7,11 +7,11 @@ use std::pin::Pin;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use zv_core::crypto::{CipherEnvelope, KdfParams};
-use zv_core::models::{EncryptedRecord, SyncPushChange};
+use zv_core::models::SyncPushChange;
 
 use crate::error::ApiError;
-pub use models::{DeviceRecord, RefreshOutcome, SyncPushOutcome, UserRecord};
-pub use sqlite::SqliteStorage;
+pub use models::{DeviceRecord, RefreshOutcome, SyncPullOutcome, SyncPushOutcome, UserRecord};
+pub use sqlite::{validate_record_envelope, validate_wrapped_key_envelope, SqliteStorage};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send + 'a>>;
 
@@ -76,12 +76,13 @@ pub trait Storage: Send + Sync {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, ()>;
 
-    /// 按单调递增 revision 拉取增量加密记录
+    /// 在只读事务内按单调递增 revision 拉取增量加密记录（支持可选 limit 分页）
     fn pull_sync(
         &self,
         user_id: Uuid,
         since_revision: i64,
-    ) -> BoxFuture<'_, (i64, Vec<EncryptedRecord>)>;
+        limit: Option<i64>,
+    ) -> BoxFuture<'_, SyncPullOutcome>;
 
     /// 在单事务内以乐观并发语义原子提交变更批
     fn push_sync_atomic(

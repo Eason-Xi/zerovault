@@ -7,6 +7,9 @@ use crate::error::{Result, ZvError};
 use crate::models::{CustomField, CustomFieldType, Folder, ItemData, LoginUri, VaultItem};
 use crate::transfer::VaultExportData;
 
+const MAX_CSV_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CSV_RECORDS: usize = 50_000;
+
 fn get_col(row: &csv::StringRecord, headers: &HashMap<String, usize>, names: &[&str]) -> Option<String> {
     for &name in names {
         if let Some(&idx) = headers.get(name) {
@@ -14,6 +17,24 @@ fn get_col(row: &csv::StringRecord, headers: &HashMap<String, usize>, names: &[&
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 读取敏感列（如密码、正文）时保留原始首尾空白，仅当完全为空串时返回 None
+fn get_col_preserve_whitespace(
+    row: &csv::StringRecord,
+    headers: &HashMap<String, usize>,
+    names: &[&str],
+) -> Option<String> {
+    for &name in names {
+        if let Some(&idx) = headers.get(name) {
+            if let Some(val) = row.get(idx) {
+                if !val.is_empty() {
+                    return Some(val.to_string());
                 }
             }
         }
@@ -36,6 +57,11 @@ fn parse_bw_fields(raw: &str) -> Vec<CustomField> {
 
 /// 从通用 CSV（自动兼容 Chrome 密码导出与 Bitwarden CSV 格式）导入为密码库数据
 pub fn import_csv(csv_str: &str) -> Result<VaultExportData> {
+    if csv_str.len() > MAX_CSV_BYTES {
+        return Err(ZvError::TransferError(
+            "CSV 文件大小超过 32 MiB 安全上限".into(),
+        ));
+    }
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(csv_str.as_bytes());
@@ -62,6 +88,11 @@ pub fn import_csv(csv_str: &str) -> Result<VaultExportData> {
     let mut items: Vec<VaultItem> = Vec::new();
 
     for record_res in reader.records() {
+        if items.len() >= MAX_CSV_RECORDS {
+            return Err(ZvError::TransferError(
+                "CSV 导入行数超过 50,000 条安全上限".into(),
+            ));
+        }
         let row = record_res
             .map_err(|e| ZvError::TransferError(format!("解析 CSV 数据行失败: {e}")))?;
 
@@ -90,7 +121,7 @@ pub fn import_csv(csv_str: &str) -> Result<VaultExportData> {
             .unwrap_or_else(|| "login".to_string())
             .to_ascii_lowercase();
 
-        let notes = get_col(&row, &headers, &["notes", "note"]);
+        let notes = get_col_preserve_whitespace(&row, &headers, &["notes", "note"]);
         let custom_fields = get_col(&row, &headers, &["fields"])
             .map(|f| parse_bw_fields(&f))
             .unwrap_or_default();
@@ -104,7 +135,8 @@ pub fn import_csv(csv_str: &str) -> Result<VaultExportData> {
             )
         } else {
             let username = get_col(&row, &headers, &["login_username", "username"]);
-            let password = get_col(&row, &headers, &["login_password", "password"]);
+            let password =
+                get_col_preserve_whitespace(&row, &headers, &["login_password", "password"]);
             let uri_raw = get_col(&row, &headers, &["login_uri", "url"]);
             let totp = get_col(&row, &headers, &["login_totp", "totp"]);
             let uris = uri_raw

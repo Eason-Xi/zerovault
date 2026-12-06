@@ -5,9 +5,11 @@ pub mod keys;
 pub mod protocol;
 pub mod recovery;
 
+#[cfg(any(test, feature = "deterministic-test-vectors"))]
+pub use aead::encrypt_with_nonce;
 pub use aead::{
-    decrypt_with_key, encrypt_with_key, encrypt_with_nonce, AadContext, CipherEnvelope,
-    AEAD_ALGORITHM, ENVELOPE_VERSION, NONCE_LEN,
+    decrypt_with_key, encrypt_with_key, AadContext, CipherEnvelope, AEAD_ALGORITHM,
+    ENVELOPE_VERSION, NONCE_LEN,
 };
 pub use hkdf::{
     derive_master_subkeys, derive_recovery_subkeys, INFO_MASTER_AUTH, INFO_MASTER_WRAP,

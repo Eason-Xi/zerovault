@@ -7,7 +7,7 @@
 ## 1. 通用编码与规范化约定
 
 - **二进制编码**：全系统所有二进制字段（`kdf_salt`、`auth_verifier`、`recovery_auth_verifier`、`nonce`、`ct`、`session_key`）统一采用 **Base64url 无填充（RFC 4648 §5，`URL_SAFE_NO_PAD`）**。
-- **邮箱规范化**：所有客户端与服务端模块在任何哈希、HMAC 或查库之前，均对邮箱执行 `email.trim().to_lowercase()`（见 `canonicalize_email`）。
+- **邮箱规范化与校验**：所有客户端与服务端模块在任何哈希、HMAC 或查库之前，均调用 `canonicalize_email` 执行 `email.trim().to_lowercase()`，并严格强制总长 `<= 254` 字符、禁止控制字符或内部空白、恰好包含一个 `@`、本地部分 `1..=64` 字符、域名包含 `.` 且不以 `.` 起止或包含 `..`。
 - **UUID 生成时机**：注册时由客户端生成 `user_id = Uuid::new_v4()`，使得客户端在单次 `POST /api/v1/auth/register` 请求前即可将 `user_id` 绑定到 `VaultKey` 封装信封的 AAD 中。
 
 ---
@@ -54,9 +54,10 @@ MasterPassword + 32B Random Salt
 - **默认 Salt**：32 字节（`OsRng`），Base64url 编码后为 43 字符。
 - **生产策略（`KdfPolicy::Production`）强校验范围**：
   - `algorithm == "argon2id"`，`version == 19`（`0x13`）
-  - `65536 <= m_cost_kib <= 1_048_576`（64 MiB ~ 1 GiB）
-  - `3 <= t_cost <= 20`
+  - `65_536 <= m_cost_kib <= 262_144`（64 MiB ~ 256 MiB）
+  - `3 <= t_cost <= 10`
   - `1 <= p_cost <= 4`
+  - **总工作量积上限**：`m_cost_kib * t_cost <= 1_048_576`（防止被劫持或恶意 `.zvbak` / `prelogin` 触发 WASM 线性内存 OOM 或客户端卡死）
   - `salt` 解码长度必须在 `16..=64` 字节之间（推荐 32 字节）。
 - **测试加速特性**：`insecure-test-kdf` feature 仅允许在测试与 `dev-dependencies` 中启用（提供 `KdfPolicy::TestFast`，默认编译关闭）。服务端生产默认强制校验 `KdfPolicy::Production`。
 
@@ -111,7 +112,7 @@ MasterPassword + 32B Random Salt
 }
 ```
 
-解密时强制检验：`v == 1`、`alg == "xchacha20poly1305"`、`nonce.len() == 24`、`ct.len() >= 16`。
+解密时强制检验：`v == 1`、`alg == "xchacha20poly1305"`、`nonce.len() == 24`、`ct.len() >= 16`（且服务端对封装 `VaultKey` 的信封强制校验 `ct.len() == 48`，对业务记录密文限制 `ct.len() <= 256 KiB`）。生产加密统一通过随机生成 24 字节 Nonce 的 `encrypt_with_key` 完成；`encrypt_with_nonce` 受 `#[cfg(any(test, feature = "deterministic-test-vectors"))]` 特性门控，避免默认编译下误用固定 Nonce。
 
 ### 4.2 强制规范化 AAD 上下文（`AadContext`）
 
@@ -149,10 +150,11 @@ MasterPassword + 32B Random Salt
 
 ### 6.1 客户端内存安全
 
+- `argon2` crate 全局开启 `"zeroize"` feature，在完成密钥派生后自动清零内部工作块（`Block`）与初始哈希缓冲（$H_0$）。
 - 所有 7 个核心密钥（`MasterKey`、`ServerAuthKey`、`MasterWrapKey`、`RecoveryKey`、`RecoveryAuthKey`、`RecoveryWrapKey`、`VaultKey`）均封装为独立 Newtype，实现 `Zeroize` 与 `ZeroizeOnDrop`。
-- 密钥结构手动实现 `Debug` 输出 `<TypeName>([REDACTED])`，严禁实现 `Serialize` 与 `Display`。
-- 解码与明文中间缓冲区统一包裹 `zeroize::Zeroizing<...>`。
-- 原生 CLI `zv unlock` 不落盘明文主密码，仅用 256-bit 随机 `session_key`（经 `ZV_SESSION` 环境变量传递）加密 `VaultKey` 写入 `0600` 权限的 `session.enc`。
+- 密钥结构及业务凭证/配置（`TotpConfig`、`RegistrationOutput`、`LoginMaterial`、`RegistrationBundle`、`PasswordRotationPayload`、`RecoveryResetPayload`、`RecoveryChallengeOutput`）均手动实现 `Debug` 脱敏输出 `[REDACTED]`，严禁实现 `Serialize` 与 `Display`（`RegistrationOutput` 与 `LoginMaterial` 并提供 `zeroize_sensitive()`）。
+- 解码（含 Crockford 恢复码解析、TOTP Base32 密钥解码与 HMAC 摘要）与明文中间缓冲区统一包裹 `zeroize::Zeroizing<...>`。
+- 原生 CLI `zv unlock` 不落盘明文主密码，仅用 256-bit 随机 `session_key`（经 `ZV_SESSION` 环境变量传递）加密 `VaultKey` 原子写入 `0600` 权限的 `session.enc`，并将用户身份与有效期绑定入 AAD：`zv:v1|cli-session|u:{user_id}|exp:{exp}`（禁止跨账号复用）。
 
 ### 6.2 服务端零知识防护与认证存储
 

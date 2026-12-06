@@ -81,6 +81,27 @@ fn totp_uri_roundtrip_and_rfc4226_base() {
     // 支持裸 Base32 输入
     let raw_cfg = parse_totp_input("jbsw y3dp ehpk 3pxp").unwrap();
     assert_eq!(raw_cfg.secret_b32, "JBSWY3DPEHPK3PXP");
+
+    // AUD-11: TotpConfig Debug 脱敏
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(cfg_dbg.contains("[REDACTED]"));
+    assert!(!cfg_dbg.contains("JBSWY3DPEHPK3PXP"));
+
+    // AUD-19: otpauth path 中保留 + 与 &
+    let plus_uri = "otpauth://totp/AT%26T:alice%2Btag%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=AT%26T";
+    let parsed_plus = parse_otpauth_uri(plus_uri).unwrap();
+    assert_eq!(parsed_plus.issuer.as_deref(), Some("AT&T"));
+    assert_eq!(
+        parsed_plus.account_name.as_deref(),
+        Some("alice+tag@example.com")
+    );
+    let rebuilt = to_otpauth_uri(&parsed_plus).unwrap();
+    let reparsed = parse_otpauth_uri(&rebuilt).unwrap();
+    assert_eq!(reparsed.issuer.as_deref(), Some("AT&T"));
+    assert_eq!(
+        reparsed.account_name.as_deref(),
+        Some("alice+tag@example.com")
+    );
 }
 
 #[test]
@@ -88,7 +109,38 @@ fn uri_matching_covers_all_modes_and_never_panics() {
     assert!(match_uri("https://github.com/login", "https://gist.github.com/user", UriMatchMode::Domain));
     assert!(match_uri("https://portal.example.co.uk", "https://auth.example.co.uk/a", UriMatchMode::Domain));
     assert!(!match_uri("https://a.co.uk", "https://b.co.uk", UriMatchMode::Domain));
-    assert!(match_uri("127.0.0.1:8080", "http://127.0.0.1:9000", UriMatchMode::Domain));
+    assert!(match_uri("http://127.0.0.1:8080", "http://127.0.0.1:9000", UriMatchMode::Domain));
+    assert!(!match_uri("https://127.0.0.1:8080", "http://127.0.0.1:9000", UriMatchMode::Domain));
+
+    // AUD-06: 禁止 HTTPS 降级到明文 HTTP；拦截非 HTTP(S) 协议
+    assert!(!match_uri("https://bank.com", "http://bank.com", UriMatchMode::Domain));
+    assert!(!match_uri("https://bank.com", "http://bank.com/login", UriMatchMode::Host));
+    assert!(!match_uri("bank.com", "http://bank.com", UriMatchMode::Domain));
+    assert!(match_uri("http://bank.com", "https://bank.com", UriMatchMode::Domain));
+    assert!(!match_uri("javascript:alert(1)", "javascript:alert(1)", UriMatchMode::Domain));
+
+    // AUD-06: 多租户共享后缀与公开 PSL 防跨站隔离
+    assert!(!match_uri("https://corp.github.io", "https://evil.github.io", UriMatchMode::Domain));
+    assert!(!match_uri("https://app.pages.dev", "https://phish.pages.dev", UriMatchMode::Domain));
+    assert!(!match_uri("https://my.vercel.app", "https://bad.vercel.app", UriMatchMode::Domain));
+    assert!(match_uri("https://sub.corp.github.io", "https://corp.github.io", UriMatchMode::Domain));
+
+    // AUD-06: IPv6 方括号解析修复，不同 IPv4-mapped IPv6 不误匹配
+    assert!(!match_uri(
+        "https://[::ffff:192.0.2.1]/",
+        "https://[::ffff:10.0.2.1]/",
+        UriMatchMode::Domain
+    ));
+    assert!(match_uri(
+        "https://[::ffff:192.0.2.1]:8443/",
+        "https://[::ffff:192.0.2.1]/",
+        UriMatchMode::Domain
+    ));
+    assert!(!match_uri(
+        "https://[::ffff:192.0.2.1]:8443/",
+        "https://[::ffff:192.0.2.1]/",
+        UriMatchMode::Host
+    ));
 
     assert!(match_uri("https://app.example.com/a", "https://app.example.com/b", UriMatchMode::Host));
     assert!(!match_uri("https://app.example.com:8443", "https://app.example.com", UriMatchMode::Host));
@@ -192,4 +244,20 @@ fn vault_audit_and_matching_logins() {
     assert_eq!(report.expired_cards.len(), 1);
     assert_eq!(report.expiring_soon_cards.len(), 1);
     assert!(report.score < 100);
+
+    // AUD-13: 极端到期年份与极限年份入参不触发整数溢出 panic
+    let extreme_card = VaultItem::new(
+        "ExtremeCard",
+        ItemData::Card {
+            cardholder_name: None,
+            number: None,
+            brand: None,
+            exp_month: Some("12".into()),
+            exp_year: Some("999999999".into()),
+            code: None,
+        },
+        now,
+    );
+    let r2 = audit_vault(&[extreme_card], i32::MAX, 12);
+    assert_eq!(r2.total_active_items, 1);
 }

@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
 pub mod api {
     use serde::{Deserialize, Serialize};
     use uuid::Uuid;
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, Zeroizing};
     use zv_core::audit::{audit_vault as core_audit_vault, AuditReport};
     use zv_core::crypto::{
         decrypt_vault_record, derive_login_material, derive_recovery_material,
@@ -74,16 +74,19 @@ pub mod api {
     }
 
     pub fn prepare_register_with_policy(raw_json: &str, policy: KdfPolicy) -> Result<String, String> {
-        let req: PrepareRegisterRequest = parse_json(raw_json)?;
-        let kdf = req.kdf.unwrap_or_default();
-        let out = prepare_registration(&req.email, &req.master_password, kdf, policy)
-            .map_err(err_json)?;
+        let mut req: PrepareRegisterRequest = parse_json(raw_json)?;
+        let kdf = req.kdf.take().unwrap_or_default();
+        let out_res = prepare_registration(&req.email, &req.master_password, kdf, policy);
+        req.master_password.zeroize();
+        let out = out_res.map_err(err_json)?;
         let resp = PrepareRegisterResponse {
             bundle: out.bundle,
             vault_key_b64: out.vault_key.to_base64url(),
             recovery_key_formatted: out.recovery_key_formatted,
         };
-        to_json(&resp)
+        let encoded = to_json(&resp);
+        drop(resp);
+        encoded
     }
 
     pub fn prepare_register(raw_json: &str) -> Result<String, String> {
@@ -107,13 +110,15 @@ pub mod api {
         raw_json: &str,
         policy: KdfPolicy,
     ) -> Result<String, String> {
-        let req: DeriveLoginKeysRequest = parse_json(raw_json)?;
-        let mat = derive_login_material(&req.master_password, &req.kdf_salt, &req.kdf, policy)
-            .map_err(err_json)?;
+        let mut req: DeriveLoginKeysRequest = parse_json(raw_json)?;
+        let mat_res = derive_login_material(&req.master_password, &req.kdf_salt, &req.kdf, policy);
+        req.master_password.zeroize();
+        let mut mat = mat_res.map_err(err_json)?;
         let resp = DeriveLoginKeysResponse {
-            auth_verifier: mat.auth_verifier,
+            auth_verifier: std::mem::take(&mut mat.auth_verifier),
             master_wrap_key_b64: mat.master_wrap_key.to_base64url(),
         };
+        mat.zeroize_sensitive();
         to_json(&resp)
     }
 
@@ -136,14 +141,16 @@ pub mod api {
     }
 
     pub fn unwrap_vault_key(raw_json: &str) -> Result<String, String> {
-        let req: UnwrapVaultKeyRequest = parse_json(raw_json)?;
-        let vk = if req.is_recovery {
-            let rk = RecoveryWrapKey::from_base64url(&req.wrap_key_b64).map_err(err_json)?;
-            unwrap_vault_key_with_recovery(req.user_id, &rk, &req.envelope).map_err(err_json)?
+        let mut req: UnwrapVaultKeyRequest = parse_json(raw_json)?;
+        let vk_res = if req.is_recovery {
+            RecoveryWrapKey::from_base64url(&req.wrap_key_b64)
+                .and_then(|rk| unwrap_vault_key_with_recovery(req.user_id, &rk, &req.envelope))
         } else {
-            let mk = MasterWrapKey::from_base64url(&req.wrap_key_b64).map_err(err_json)?;
-            unwrap_vault_key_with_master(req.user_id, &mk, &req.envelope).map_err(err_json)?
+            MasterWrapKey::from_base64url(&req.wrap_key_b64)
+                .and_then(|mk| unwrap_vault_key_with_master(req.user_id, &mk, &req.envelope))
         };
+        req.wrap_key_b64.zeroize();
+        let vk = vk_res.map_err(err_json)?;
         let resp = UnwrapVaultKeyResponse {
             vault_key_b64: vk.to_base64url(),
         };
@@ -164,18 +171,21 @@ pub mod api {
         raw_json: &str,
         policy: KdfPolicy,
     ) -> Result<String, String> {
-        let req: PrepareRotatePasswordRequest = parse_json(raw_json)?;
-        let vault_key = VaultKey::from_base64url(&req.vault_key_b64).map_err(err_json)?;
-        let new_kdf = req.new_kdf.unwrap_or_default();
-        let payload = rotate_master_password(
+        let mut req: PrepareRotatePasswordRequest = parse_json(raw_json)?;
+        let vk_res = VaultKey::from_base64url(&req.vault_key_b64);
+        req.vault_key_b64.zeroize();
+        let vault_key = vk_res.map_err(err_json)?;
+        let new_kdf = req.new_kdf.take().unwrap_or_default();
+        let payload_res = rotate_master_password(
             req.user_id,
             &vault_key,
-            req.old_auth_verifier,
+            std::mem::take(&mut req.old_auth_verifier),
             &req.new_master_password,
             new_kdf,
             policy,
-        )
-        .map_err(err_json)?;
+        );
+        req.new_master_password.zeroize();
+        let payload = payload_res.map_err(err_json)?;
         to_json(&payload)
     }
 
@@ -195,8 +205,10 @@ pub mod api {
     }
 
     pub fn derive_recovery_keys(raw_json: &str) -> Result<String, String> {
-        let req: DeriveRecoveryKeysRequest = parse_json(raw_json)?;
-        let (auth, wrap) = derive_recovery_material(&req.recovery_key).map_err(err_json)?;
+        let mut req: DeriveRecoveryKeysRequest = parse_json(raw_json)?;
+        let res = derive_recovery_material(&req.recovery_key);
+        req.recovery_key.zeroize();
+        let (auth, wrap) = res.map_err(err_json)?;
         let resp = DeriveRecoveryKeysResponse {
             recovery_auth_verifier: auth.to_base64url(),
             recovery_wrap_key_b64: wrap.to_base64url(),
@@ -224,17 +236,19 @@ pub mod api {
         raw_json: &str,
         policy: KdfPolicy,
     ) -> Result<String, String> {
-        let req: PrepareRecoveryCompleteRequest = parse_json(raw_json)?;
-        let new_kdf = req.new_kdf.unwrap_or_default();
-        let (payload, vault_key) = recover_and_reset_password(
+        let mut req: PrepareRecoveryCompleteRequest = parse_json(raw_json)?;
+        let new_kdf = req.new_kdf.take().unwrap_or_default();
+        let res = recover_and_reset_password(
             req.user_id,
             &req.recovery_key,
             &req.recovery_wrapped_vault_key,
             &req.new_master_password,
             new_kdf,
             policy,
-        )
-        .map_err(err_json)?;
+        );
+        req.recovery_key.zeroize();
+        req.new_master_password.zeroize();
+        let (payload, vault_key) = res.map_err(err_json)?;
         let resp = PrepareRecoveryCompleteResponse {
             payload,
             vault_key_b64: vault_key.to_base64url(),
@@ -256,8 +270,10 @@ pub mod api {
     }
 
     pub fn encrypt_record(raw_json: &str) -> Result<String, String> {
-        let req: EncryptRecordRequest = parse_json(raw_json)?;
-        let vault_key = VaultKey::from_base64url(&req.vault_key_b64).map_err(err_json)?;
+        let mut req: EncryptRecordRequest = parse_json(raw_json)?;
+        let vk_res = VaultKey::from_base64url(&req.vault_key_b64);
+        req.vault_key_b64.zeroize();
+        let vault_key = vk_res.map_err(err_json)?;
         let envelope = encrypt_vault_record(
             &vault_key,
             req.user_id,
@@ -279,8 +295,10 @@ pub mod api {
     }
 
     pub fn decrypt_record(raw_json: &str) -> Result<String, String> {
-        let req: DecryptRecordRequest = parse_json(raw_json)?;
-        let vault_key = VaultKey::from_base64url(&req.vault_key_b64).map_err(err_json)?;
+        let mut req: DecryptRecordRequest = parse_json(raw_json)?;
+        let vk_res = VaultKey::from_base64url(&req.vault_key_b64);
+        req.vault_key_b64.zeroize();
+        let vault_key = vk_res.map_err(err_json)?;
         let value: serde_json::Value = decrypt_vault_record(
             &vault_key,
             req.user_id,
@@ -388,9 +406,11 @@ pub mod api {
     }
 
     pub fn export_zvbak_with_policy(raw_json: &str, policy: KdfPolicy) -> Result<String, String> {
-        let req: ExportZvbakRequest = parse_json(raw_json)?;
-        let kdf = req.kdf.unwrap_or_default();
-        core_export_zvbak(&req.data, &req.backup_password, kdf, policy).map_err(err_json)
+        let mut req: ExportZvbakRequest = parse_json(raw_json)?;
+        let kdf = req.kdf.take().unwrap_or_default();
+        let res = core_export_zvbak(&req.data, &req.backup_password, kdf, policy);
+        req.backup_password.zeroize();
+        res.map_err(err_json)
     }
 
     pub fn export_zvbak(raw_json: &str) -> Result<String, String> {
@@ -404,9 +424,10 @@ pub mod api {
     }
 
     pub fn import_zvbak_with_policy(raw_json: &str, policy: KdfPolicy) -> Result<String, String> {
-        let req: ImportZvbakRequest = parse_json(raw_json)?;
-        let data =
-            core_import_zvbak(&req.zvbak_json, &req.backup_password, policy).map_err(err_json)?;
+        let mut req: ImportZvbakRequest = parse_json(raw_json)?;
+        let res = core_import_zvbak(&req.zvbak_json, &req.backup_password, policy);
+        req.backup_password.zeroize();
+        let data = res.map_err(err_json)?;
         to_json(&data)
     }
 

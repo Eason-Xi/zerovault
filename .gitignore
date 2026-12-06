@@ -1,10 +1,16 @@
-# Rust 构建产物
+# Rust 构建产物（保留 Cargo.lock 入库锁定依赖树）
 /target
 **/*.rs.bk
-Cargo.lock
 
 # WASM 构建产出（由 scripts/build-wasm.sh 生成）
 packages/zv-wasm-pkg/
+
+# 前端依赖与构建产物
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+coverage/
 
 # SQLite 与本地运行时文件
 *.db
@@ -13,6 +19,7 @@ packages/zv-wasm-pkg/
 *.zvbak
 .env
 .env.*
+!.env.example
 
 # 编辑器与操作系统文件
 .DS_Store

@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use regex::RegexBuilder;
-use url::Url;
+use url::{Host, Url};
 
 use crate::models::{ItemData, UriMatchMode, VaultItem};
 
@@ -9,50 +9,64 @@ use crate::models::{ItemData, UriMatchMode, VaultItem};
 const MAX_REGEX_LEN: usize = 256;
 const MAX_REGEX_SIZE_BYTES: usize = 64 * 1024;
 
-/// 常见两级公共后缀表（用于无需外置完整 PSL 数据库下的标准主域提取）
-const TWO_LEVEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.cn", "net.cn", "org.cn", "gov.cn",
-    "edu.cn", "com.au", "net.au", "org.au", "edu.au", "co.jp", "ne.jp", "or.jp", "ac.jp",
-    "go.jp", "com.hk", "org.hk", "edu.hk", "com.tw", "org.tw", "edu.tw", "com.sg", "org.sg",
-    "co.kr", "or.kr", "com.br", "com.mx", "co.in", "co.nz", "co.za",
-];
-
-fn parse_flexible_url(raw: &str) -> Option<Url> {
+fn parse_http_like_url(raw: &str) -> Option<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.contains("://") {
-        Url::parse(trimmed).ok()
+
+    let url = if trimmed.contains("://") {
+        Url::parse(trimmed).ok()?
+    } else if !trimmed.starts_with('[')
+        && trimmed.contains(':')
+        && Url::parse(trimmed)
+            .ok()
+            .is_some_and(|u| !matches!(u.scheme(), "http" | "https"))
+    {
+        // 拦截 javascript:alert(1) / data:... / mailto:... 等非 HTTP(S) URI
+        return None;
     } else {
-        Url::parse(&format!("https://{trimmed}")).ok()
+        Url::parse(&format!("https://{trimmed}")).ok()?
+    };
+
+    match url.scheme() {
+        "http" | "https" => Some(url),
+        _ => None,
     }
 }
 
-fn normalized_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
-    let url = parse_flexible_url(raw)?;
-    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    let port = url.port_or_known_default();
-    Some((host, port))
+/// 防止 HTTPS 凭据降级自动填充到明文 HTTP 页面
+fn scheme_compatible(stored_scheme: &str, target_scheme: &str) -> bool {
+    matches!(
+        (stored_scheme, target_scheme),
+        ("https", "https") | ("http", "http") | ("http", "https")
+    )
 }
 
-/// 从任意域名或主机提取可注册基础主域（eTLD+1）；IP 与 localhost 返回原 host
+fn normalized_host_string(host: Host<&str>) -> String {
+    match host {
+        Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    }
+}
+
+/// 从任意域名或主机提取可注册基础主域（eTLD+1，接入完整 Mozilla Public Suffix List）；IP 与 localhost 返回规范化主机
 pub fn extract_registrable_domain(host: &str) -> String {
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if clean.is_empty() || clean == "localhost" || clean.parse::<IpAddr>().is_ok() {
         return clean;
     }
 
-    let labels: Vec<&str> = clean.split('.').collect();
-    if labels.len() <= 2 {
-        return clean;
-    }
-
-    let tail_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if TWO_LEVEL_PUBLIC_SUFFIXES.contains(&tail_two.as_str()) && labels.len() >= 3 {
-        return format!("{}.{}", labels[labels.len() - 3], tail_two);
-    }
-    tail_two
+    psl::domain(clean.as_bytes())
+        .and_then(|d| std::str::from_utf8(d.as_bytes()).ok())
+        .map(ToString::to_string)
+        .unwrap_or(clean)
 }
 
 /// 按指定匹配模式判定目标 URL 是否匹配保存的 URI 规则（绝不 panic）
@@ -68,22 +82,48 @@ pub fn match_uri(stored_uri: &str, target_url: &str, mode: UriMatchMode) -> bool
         UriMatchMode::Exact => stored == target,
         UriMatchMode::StartsWith => target.starts_with(stored),
         UriMatchMode::Host => {
-            let Some((s_host, s_port)) = normalized_host_and_port(stored) else {
+            let Some(s_url) = parse_http_like_url(stored) else {
                 return false;
             };
-            let Some((t_host, t_port)) = normalized_host_and_port(target) else {
+            let Some(t_url) = parse_http_like_url(target) else {
                 return false;
             };
-            s_host == t_host && s_port == t_port
+            if !scheme_compatible(s_url.scheme(), t_url.scheme()) {
+                return false;
+            }
+            let (Some(s_host), Some(t_host)) = (s_url.host(), t_url.host()) else {
+                return false;
+            };
+            normalized_host_string(s_host) == normalized_host_string(t_host)
+                && s_url.port_or_known_default() == t_url.port_or_known_default()
         }
         UriMatchMode::Domain => {
-            let Some((s_host, _)) = normalized_host_and_port(stored) else {
+            let Some(s_url) = parse_http_like_url(stored) else {
                 return false;
             };
-            let Some((t_host, _)) = normalized_host_and_port(target) else {
+            let Some(t_url) = parse_http_like_url(target) else {
                 return false;
             };
-            extract_registrable_domain(&s_host) == extract_registrable_domain(&t_host)
+            if !scheme_compatible(s_url.scheme(), t_url.scheme()) {
+                return false;
+            }
+            let (Some(s_host), Some(t_host)) = (s_url.host(), t_url.host()) else {
+                return false;
+            };
+            match (s_host, t_host) {
+                (Host::Ipv4(a), Host::Ipv4(b)) => a == b,
+                (Host::Ipv6(a), Host::Ipv6(b)) => a == b,
+                (Host::Domain(sa), Host::Domain(tb)) => {
+                    let s_clean = sa.trim_end_matches('.').to_ascii_lowercase();
+                    let t_clean = tb.trim_end_matches('.').to_ascii_lowercase();
+                    if s_clean == "localhost" || t_clean == "localhost" {
+                        s_clean == t_clean
+                    } else {
+                        extract_registrable_domain(&s_clean) == extract_registrable_domain(&t_clean)
+                    }
+                }
+                _ => false,
+            }
         }
         UriMatchMode::Regex => {
             if stored.len() > MAX_REGEX_LEN {

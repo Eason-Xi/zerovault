@@ -1,5 +1,8 @@
+use std::fmt;
+
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::crypto::aead::{decrypt_with_key, encrypt_with_key, AadContext, CipherEnvelope};
 use crate::crypto::hkdf::{derive_master_subkeys, derive_recovery_subkeys};
@@ -14,7 +17,7 @@ use crate::error::Result;
 use crate::models::sync::RecordScope;
 
 /// 发送至服务端的注册请求载荷（纯零知识密文与认证凭证）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RegistrationBundle {
     pub user_id: Uuid,
     pub email: String,
@@ -26,24 +29,73 @@ pub struct RegistrationBundle {
     pub recovery_wrapped_vault_key: CipherEnvelope,
 }
 
+impl fmt::Debug for RegistrationBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationBundle")
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .field("kdf", &self.kdf)
+            .field("auth_verifier", &"[REDACTED]")
+            .field("recovery_auth_verifier", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// 客户端注册准备输出（含本地密钥与需展示给用户离线保管的恢复码）
-#[derive(Debug)]
 pub struct RegistrationOutput {
     pub bundle: RegistrationBundle,
     pub vault_key: VaultKey,
     pub recovery_key_formatted: String,
 }
 
+impl fmt::Debug for RegistrationOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationOutput")
+            .field("bundle", &self.bundle)
+            .field("vault_key", &self.vault_key)
+            .field("recovery_key_formatted", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl RegistrationOutput {
+    /// 主动擦除注册输出中包含的全部敏感内存材料
+    pub fn zeroize_sensitive(&mut self) {
+        self.recovery_key_formatted.zeroize();
+        self.bundle.auth_verifier.zeroize();
+        self.bundle.recovery_auth_verifier.zeroize();
+        self.vault_key.zeroize();
+    }
+}
+
 /// 登录派生物料
-#[derive(Debug)]
 pub struct LoginMaterial {
     pub server_auth_key: ServerAuthKey,
     pub master_wrap_key: MasterWrapKey,
     pub auth_verifier: String,
 }
 
+impl fmt::Debug for LoginMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginMaterial")
+            .field("server_auth_key", &self.server_auth_key)
+            .field("master_wrap_key", &self.master_wrap_key)
+            .field("auth_verifier", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl LoginMaterial {
+    /// 主动擦除登录派生物料中包含的全部敏感内存数据
+    pub fn zeroize_sensitive(&mut self) {
+        self.auth_verifier.zeroize();
+        self.server_auth_key.zeroize();
+        self.master_wrap_key.zeroize();
+    }
+}
+
 /// 改密重封装产物
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasswordRotationPayload {
     pub old_auth_verifier: String,
     pub new_kdf: KdfParams,
@@ -52,14 +104,34 @@ pub struct PasswordRotationPayload {
     pub new_master_wrapped_vault_key: CipherEnvelope,
 }
 
+impl fmt::Debug for PasswordRotationPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordRotationPayload")
+            .field("old_auth_verifier", &"[REDACTED]")
+            .field("new_kdf", &self.new_kdf)
+            .field("new_auth_verifier", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// 使用恢复码重置主密码产物
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RecoveryResetPayload {
     pub recovery_auth_verifier: String,
     pub new_kdf: KdfParams,
     pub new_kdf_salt: String,
     pub new_auth_verifier: String,
     pub new_master_wrapped_vault_key: CipherEnvelope,
+}
+
+impl fmt::Debug for RecoveryResetPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryResetPayload")
+            .field("recovery_auth_verifier", &"[REDACTED]")
+            .field("new_kdf", &self.new_kdf)
+            .field("new_auth_verifier", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// 注册阶段在本地生成全套零知识密码学材料

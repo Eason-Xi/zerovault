@@ -18,36 +18,144 @@ use crate::session::load_vault_key_from_session;
 use crate::store::{AccountRow, LocalRecordRow, LocalStore};
 
 pub const ENV_MASTER_PASSWORD: &str = "ZV_MASTER_PASSWORD";
+pub const ENV_BACKUP_PASSWORD: &str = "ZV_BACKUP_PASSWORD";
+pub const ENV_RECOVERY_KEY: &str = "ZV_RECOVERY_KEY";
 
-/// 获取主密码（优先级：命令行参数 -> `ZV_MASTER_PASSWORD` 环境变量 -> 终端交互无回显输入）
-pub fn obtain_password(
+fn read_stdin_secret(label: &str) -> Result<Zeroizing<String>> {
+    use std::io::Read;
+    let mut buf = Zeroizing::new(String::new());
+    std::io::stdin().read_to_string(&mut buf)?;
+    let trimmed = buf.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        bail!("{label} 不能为空");
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn obtain_secret_value(
     cli_opt: Option<&str>,
+    cli_flag: &str,
+    from_stdin: bool,
+    env_key: Option<&str>,
     prompt: &str,
     confirm: bool,
+    label: &str,
+    trim_whitespace: bool,
 ) -> Result<Zeroizing<String>> {
-    if let Some(p) = cli_opt {
-        if p.is_empty() {
-            bail!("主密码不能为空");
+    let normalize = |raw: &str| -> Result<Zeroizing<String>> {
+        let val = if trim_whitespace { raw.trim() } else { raw };
+        if val.is_empty() {
+            bail!("{label} 不能为空");
         }
-        return Ok(Zeroizing::new(p.to_string()));
+        Ok(Zeroizing::new(val.to_string()))
+    };
+
+    if let Some(p) = cli_opt {
+        eprintln!(
+            "警告: 通过命令行参数 {cli_flag} 传入{label}会暴露在进程列表与 Shell 历史中，建议改用交互输入、--*-stdin 或环境变量。"
+        );
+        return normalize(p);
     }
-    if let Ok(env_p) = std::env::var(ENV_MASTER_PASSWORD) {
-        if !env_p.is_empty() {
-            return Ok(Zeroizing::new(env_p));
+    if from_stdin {
+        let s = read_stdin_secret(label)?;
+        return normalize(&s);
+    }
+    if let Some(env_name) = env_key {
+        if let Ok(env_p) = std::env::var(env_name) {
+            if !env_p.is_empty() {
+                return normalize(&env_p);
+            }
         }
     }
 
     let first = Zeroizing::new(rpassword::prompt_password(prompt)?);
-    if first.is_empty() {
-        bail!("主密码不能为空");
-    }
+    let checked = normalize(&first)?;
     if confirm {
-        let second = Zeroizing::new(rpassword::prompt_password("请再次确认密码: ")?);
-        if first.as_str() != second.as_str() {
-            bail!("两次输入的密码不一致");
+        let second =
+            Zeroizing::new(rpassword::prompt_password(format!("请再次确认{label}: "))?);
+        let second_norm = normalize(&second)?;
+        if checked.as_str() != second_norm.as_str() {
+            bail!("两次输入的{label}不一致");
         }
     }
-    Ok(first)
+    Ok(checked)
+}
+
+/// 获取主密码（优先级：命令行参数 -> `--password-stdin` -> `ZV_MASTER_PASSWORD` -> 终端交互无回显输入）
+pub fn obtain_password(
+    cli_opt: Option<&str>,
+    from_stdin: bool,
+    prompt: &str,
+    confirm: bool,
+) -> Result<Zeroizing<String>> {
+    obtain_secret_value(
+        cli_opt,
+        "--password",
+        from_stdin,
+        Some(ENV_MASTER_PASSWORD),
+        prompt,
+        confirm,
+        "主密码",
+        false,
+    )
+}
+
+/// 获取 `.zvbak` 独立备份密码（优先级：`--backup-password` -> `--backup-password-stdin` -> `ZV_BACKUP_PASSWORD` -> 交互无回显输入；严禁静默回退 `ZV_MASTER_PASSWORD`）
+pub fn obtain_backup_password(
+    cli_opt: Option<&str>,
+    from_stdin: bool,
+    prompt: &str,
+    confirm: bool,
+) -> Result<Zeroizing<String>> {
+    obtain_secret_value(
+        cli_opt,
+        "--backup-password",
+        from_stdin,
+        Some(ENV_BACKUP_PASSWORD),
+        prompt,
+        confirm,
+        "备份密码",
+        false,
+    )
+}
+
+/// 获取恢复码（优先级：`--recovery-key` -> `--recovery-key-file` -> `--recovery-key-stdin` -> `ZV_RECOVERY_KEY` -> 交互无回显输入）
+pub fn obtain_recovery_key(
+    cli_opt: Option<&str>,
+    file_opt: Option<&str>,
+    from_stdin: bool,
+) -> Result<Zeroizing<String>> {
+    if cli_opt.is_some() {
+        return obtain_secret_value(
+            cli_opt,
+            "--recovery-key",
+            false,
+            None,
+            "请输入恢复码 (ZV1-...): ",
+            false,
+            "恢复码",
+            true,
+        );
+    }
+    if let Some(path) = file_opt {
+        let content = Zeroizing::new(std::fs::read_to_string(path)?);
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            bail!("恢复码文件 '{path}' 内容为空");
+        }
+        return Ok(Zeroizing::new(trimmed.to_string()));
+    }
+    obtain_secret_value(
+        None,
+        "--recovery-key",
+        from_stdin,
+        Some(ENV_RECOVERY_KEY),
+        "请输入恢复码 (ZV1-...): ",
+        false,
+        "恢复码",
+        true,
+    )
 }
 
 /// 解析或获取服务端地址（命令行覆盖 -> 本地配置/已登录账户）
@@ -70,11 +178,11 @@ pub fn unlock_vault_key(
     cli_pw: Option<&str>,
 ) -> Result<(AccountRow, VaultKey)> {
     let account = store.require_account()?;
-    if let Some(vk) = load_vault_key_from_session(data_dir)? {
+    if let Some(vk) = load_vault_key_from_session(data_dir, account.user_id)? {
         return Ok((account, vk));
     }
 
-    let password = obtain_password(cli_pw, "请输入主密码解锁密码库: ", false)?;
+    let password = obtain_password(cli_pw, false, "请输入主密码解锁密码库: ", false)?;
     let mat = derive_login_material(
         &password,
         &account.kdf_salt,
@@ -146,6 +254,7 @@ pub fn load_all_decrypted(
     let mut folders = Vec::new();
     let mut items = Vec::new();
 
+    // AUD-24: 校验解密后明文 id 与信封 row.id 一致，且下游始终以明文 deleted_at 作为权威删除态
     for row in rows {
         match row.record_scope {
             RecordScope::Folder => {
@@ -156,6 +265,13 @@ pub fn load_all_decrypted(
                     RecordScope::Folder,
                     &row.envelope,
                 )?;
+                if folder.id != row.id {
+                    bail!(
+                        "本地加密文件夹记录 {} 的明文 ID ({}) 不一致",
+                        row.id,
+                        folder.id
+                    );
+                }
                 folders.push((row, folder));
             }
             RecordScope::Item => {
@@ -166,6 +282,13 @@ pub fn load_all_decrypted(
                     RecordScope::Item,
                     &row.envelope,
                 )?;
+                if item.id != row.id {
+                    bail!(
+                        "本地加密条目记录 {} 的明文 ID ({}) 不一致",
+                        row.id,
+                        item.id
+                    );
+                }
                 items.push((row, item));
             }
         }
