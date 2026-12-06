@@ -5,8 +5,16 @@ services:
       dockerfile: Dockerfile
     container_name: zerovault-server
     restart: unless-stopped
+    # 默认仅监听本地回环，请前置 Nginx / Caddy / Traefik 提供 TLS (HTTPS)
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       # 生产模式必须设置至少 32 字节强随机密钥（可用 openssl rand -base64 48 生成）
       ZV_ENV: ${ZV_ENV:-production}
@@ -14,15 +22,17 @@ services:
       ZV_DB_PATH: "/data/zerovault.db"
       ZV_JWT_SECRET: ${ZV_JWT_SECRET:?请设置至少32字节的 ZV_JWT_SECRET}
       ZV_PRELOGIN_PEPPER: ${ZV_PRELOGIN_PEPPER:?请设置至少32字节的 ZV_PRELOGIN_PEPPER}
-      # 逗号分隔允许的 Web PWA / Tauri / 浏览器扩展来源
-      ZV_CORS_ORIGINS: ${ZV_CORS_ORIGINS:-http://localhost:5173,tauri://localhost}
+      # 逗号分隔允许的 Web PWA / Tauri / 浏览器扩展来源（生产默认留空，按需显式指定）
+      ZV_CORS_ORIGINS: ${ZV_CORS_ORIGINS:-}
+      # 可选：前置反向代理的 CIDR 网段（如 172.16.0.0/12,127.0.0.1/32）
+      ZV_TRUSTED_PROXIES: ${ZV_TRUSTED_PROXIES:-}
       ZV_ALLOW_REGISTRATION: ${ZV_ALLOW_REGISTRATION:-true}
-      ZV_RATE_LIMIT_PER_MIN: ${ZV_RATE_LIMIT_PER_MIN:-60}
+      ZV_RATE_LIMIT_PER_MIN: ${ZV_RATE_LIMIT_PER_MIN:-30}
       RUST_LOG: ${RUST_LOG:-zv_server=info}
     volumes:
       - zerovault_data:/data
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      test: ["CMD", "/usr/local/bin/zv-server", "--healthcheck"]
       interval: 30s
       timeout: 3s
       retries: 3

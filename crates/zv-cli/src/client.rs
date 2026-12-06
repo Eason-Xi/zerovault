@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
+use reqwest::redirect::Policy;
 use reqwest::StatusCode;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use url::{Host, Url};
 use uuid::Uuid;
 use zv_core::crypto::{CipherEnvelope, KdfParams, RegistrationBundle};
 use zv_core::models::{EncryptedRecord, SyncAccepted, SyncConflict, SyncPushChange};
@@ -96,6 +98,8 @@ pub struct RecoverCompleteReq<'a> {
 #[derive(Deserialize)]
 pub struct PullSyncResp {
     pub latest_revision: i64,
+    #[serde(default)]
+    pub has_more: bool,
     pub records: Vec<EncryptedRecord>,
 }
 
@@ -110,21 +114,70 @@ pub struct PushSyncResp {
     pub conflicts: Vec<SyncConflict>,
 }
 
-/// 服务端 HTTP 客户端（支持在 Access Token 失效时自动轮换 Refresh Token 并重试）
+pub const ENV_ALLOW_INSECURE_HTTP: &str = "ZV_ALLOW_INSECURE_HTTP";
+
+fn env_allows_insecure_http() -> bool {
+    std::env::var(ENV_ALLOW_INSECURE_HTTP)
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+fn is_loopback_host(host: Option<Host<&str>>) -> bool {
+    match host {
+        Some(Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost")
+                || d.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// 校验服务端 URL（默认拒绝非回环明文 `http://`，除非显式传入 `--allow-insecure-http` 或设置 `ZV_ALLOW_INSECURE_HTTP=1`）
+pub fn validate_server_url(raw_url: &str, allow_insecure_http: bool) -> Result<String> {
+    let clean = raw_url.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        bail!("服务端地址不能为空，请使用 `zv init --server <url>` 或传入 `--server`");
+    }
+    let parsed = Url::parse(clean).map_err(|e| anyhow!("服务端 URL 格式无效: {e}"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            if !is_loopback_host(parsed.host()) {
+                if allow_insecure_http || env_allows_insecure_http() {
+                    eprintln!(
+                        "警告: 正在通过非回环明文 HTTP ({clean}) 连接服务端，认证凭证与流量存在窃听与中间人篡改风险！"
+                    );
+                } else {
+                    bail!(
+                        "安全策略拒绝连接非回环明文 HTTP 地址 '{clean}'，请改用 HTTPS 或显式传入 `--allow-insecure-http` / 设置 {ENV_ALLOW_INSECURE_HTTP}=1"
+                    );
+                }
+            }
+        }
+        other => bail!("服务端 URL 不支持协议 '{other}'，仅允许 https:// 或 http://"),
+    }
+    Ok(clean.to_string())
+}
+
+/// 服务端 HTTP 客户端（支持在 Access Token 失效时自动轮换 Refresh Token 并重试；禁用 HTTP 自动重定向）
 pub struct ApiClient {
     http: reqwest::Client,
     pub base_url: String,
 }
 
 impl ApiClient {
-    pub fn new(base_url: impl Into<String>) -> Result<Self> {
+    pub fn new(base_url: impl Into<String>, allow_insecure_http: bool) -> Result<Self> {
+        let raw = base_url.into();
+        let clean = validate_server_url(&raw, allow_insecure_http)?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(Policy::none())
             .build()?;
-        let clean = base_url.into().trim().trim_end_matches('/').to_string();
-        if clean.is_empty() {
-            bail!("服务端地址不能为空，请使用 `zv init --server <url>` 或传入 `--server`");
-        }
         Ok(Self {
             http,
             base_url: clean,
@@ -270,12 +323,19 @@ impl ApiClient {
         &self,
         store: &LocalStore,
         since_revision: i64,
+        limit: Option<i64>,
     ) -> Result<PullSyncResp> {
         let acc = store.require_account()?;
-        let url = format!(
-            "{}/api/v1/vault/sync?since_revision={since_revision}",
-            self.base_url
-        );
+        let url = match limit {
+            Some(lim) => format!(
+                "{}/api/v1/vault/sync?since_revision={since_revision}&limit={lim}",
+                self.base_url
+            ),
+            None => format!(
+                "{}/api/v1/vault/sync?since_revision={since_revision}",
+                self.base_url
+            ),
+        };
         let resp = self.http.get(&url).bearer_auth(&acc.access_token).send().await?;
         if resp.status() == StatusCode::UNAUTHORIZED {
             let new_token = self.try_refresh(store).await?;

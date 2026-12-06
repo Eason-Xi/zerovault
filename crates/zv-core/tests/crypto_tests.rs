@@ -194,3 +194,48 @@ fn registration_login_rotate_and_recovery_preserve_vault_data() {
     assert_eq!(canonicalize_email("  Foo@Bar.COM ").unwrap(), "foo@bar.com");
     assert!(canonicalize_email("not-an-email").is_err());
 }
+
+#[test]
+fn audit_fixes_kdf_upper_bounds_email_validation_and_redacted_debug() {
+    // AUD-12: 超过 256 MiB / 10 迭代或工作量乘积超过 1_048_576 被生产策略拒绝
+    let too_high_mem = KdfParams {
+        algorithm: "argon2id".into(),
+        version: 19,
+        m_cost_kib: 524_288,
+        t_cost: 3,
+        p_cost: 1,
+    };
+    assert!(too_high_mem.validate(KdfPolicy::Production).is_err());
+
+    let too_high_work = KdfParams {
+        algorithm: "argon2id".into(),
+        version: 19,
+        m_cost_kib: 262_144,
+        t_cost: 5, // 262144 * 5 = 1_310_720 > 1_048_576
+        p_cost: 1,
+    };
+    assert!(too_high_work.validate(KdfPolicy::Production).is_err());
+
+    // AUD-16: 严格邮箱校验拒绝多 @、控制字符、空白、非法点位置与超长字符串
+    assert!(canonicalize_email("@").is_err());
+    assert!(canonicalize_email("a@b@c.com").is_err());
+    assert!(canonicalize_email("alice@example..com").is_err());
+    assert!(canonicalize_email("alice@.example.com").is_err());
+    assert!(canonicalize_email("alice\n@example.com").is_err());
+    assert!(canonicalize_email("al ice@example.com").is_err());
+    let over_254 = format!("{}@example.com", "a".repeat(250));
+    assert!(canonicalize_email(&over_254).is_err());
+
+    // AUD-11: RegistrationOutput / LoginMaterial / Payload 的 Debug 脱敏
+    let kdf = KdfParams::default_test_fast();
+    let reg = prepare_registration("alice@example.com", "Master#Pass1", kdf.clone(), KdfPolicy::TestFast).unwrap();
+    let reg_dbg = format!("{reg:?}");
+    assert!(reg_dbg.contains("[REDACTED]"));
+    assert!(!reg_dbg.contains(&reg.recovery_key_formatted));
+    assert!(!reg_dbg.contains(&reg.bundle.auth_verifier));
+
+    let mat = derive_login_material("Master#Pass1", &reg.bundle.kdf_salt, &kdf, KdfPolicy::TestFast).unwrap();
+    let mat_dbg = format!("{mat:?}");
+    assert!(mat_dbg.contains("[REDACTED]"));
+    assert!(!mat_dbg.contains(&mat.auth_verifier));
+}

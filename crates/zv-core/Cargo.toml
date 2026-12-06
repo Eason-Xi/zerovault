@@ -9,6 +9,8 @@ description = "ZeroVault 零知识密码学核心与跨平台领域模型"
 default = []
 # 仅用于单元/集成测试的快速 KDF 参数策略，严禁在生产环境启用
 insecure-test-kdf = []
+# 仅用于黄金测试向量验证确定性加密，严禁在生产环境启用
+deterministic-test-vectors = []
 
 [dependencies]
 argon2.workspace = true
@@ -31,6 +33,8 @@ uuid.workspace = true
 chrono.workspace = true
 url.workspace = true
 regex.workspace = true
+psl.workspace = true
+percent-encoding.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
@@ -39,4 +43,4 @@ chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 
 [dev-dependencies]
 hex.workspace = true
-zv-core = { path = ".", features = ["insecure-test-kdf"] }
+zv-core = { path = ".", features = ["insecure-test-kdf", "deterministic-test-vectors"] }

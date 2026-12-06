@@ -10,13 +10,15 @@ use crate::error::{Result, ZvError};
 /// 默认 Salt 字节长度
 pub const SALT_LEN: usize = 32;
 
-/// 生产环境 Argon2id 最低与最高安全边界
+/// 生产环境 Argon2id 最低与最高安全边界（兼顾防 OOM 保护，特别是 WASM 线性内存安全）
 pub const PROD_MIN_M_COST_KIB: u32 = 65_536;
-pub const PROD_MAX_M_COST_KIB: u32 = 1_048_576;
+pub const PROD_MAX_M_COST_KIB: u32 = 262_144;
 pub const PROD_MIN_T_COST: u32 = 3;
-pub const PROD_MAX_T_COST: u32 = 20;
+pub const PROD_MAX_T_COST: u32 = 10;
 pub const PROD_MIN_P_COST: u32 = 1;
 pub const PROD_MAX_P_COST: u32 = 4;
+/// `m_cost_kib * t_cost` 总工作量上限，防止恶意 KDF 参数造成内存/CPU 耗尽
+pub const PROD_MAX_WORK_PRODUCT: u64 = 1_048_576;
 
 /// KDF 参数配置（序列化后与服务端共享）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,12 @@ impl KdfParams {
                     return Err(ZvError::InvalidKdfParams(format!(
                         "生产环境 p_cost 必须在 {}..={} 之间，当前为 {}",
                         PROD_MIN_P_COST, PROD_MAX_P_COST, self.p_cost
+                    )));
+                }
+                let work = u64::from(self.m_cost_kib).saturating_mul(u64::from(self.t_cost));
+                if work > PROD_MAX_WORK_PRODUCT {
+                    return Err(ZvError::InvalidKdfParams(format!(
+                        "生产环境 m_cost_kib * t_cost 工作量乘积 ({work}) 超过安全上限 {PROD_MAX_WORK_PRODUCT}"
                     )));
                 }
             }

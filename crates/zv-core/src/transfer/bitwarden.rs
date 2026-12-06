@@ -204,7 +204,7 @@ pub fn export_bitwarden_json(data: &VaultExportData) -> Result<String> {
         .collect();
 
     let mut items = Vec::with_capacity(data.items.len());
-    for item in &data.items {
+    for item in data.items.iter().filter(|item| item.deleted_at.is_none()) {
         let mut bw_fields: Vec<BwField> = item
             .custom_fields
             .iter()
@@ -357,6 +357,11 @@ pub fn export_bitwarden_json(data: &VaultExportData) -> Result<String> {
                 )
             }
             ItemData::ApiKey { service, env } => {
+                bw_fields.push(BwField {
+                    name: "zv_item_type".to_string(),
+                    value: Some("api_key".to_string()),
+                    field_type: 0,
+                });
                 if let Some(svc) = service {
                     bw_fields.push(BwField {
                         name: "zv_api_service".to_string(),
@@ -407,12 +412,22 @@ pub fn export_bitwarden_json(data: &VaultExportData) -> Result<String> {
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
-/// 从 Bitwarden 未加密 JSON 导入为 ZeroVault 密码库数据
+/// 从 Bitwarden 未加密 JSON 导入为 ZeroVault 密码库数据（统一生成新 UUID，防止外部撞车覆盖既有记录）
 pub fn import_bitwarden_json(json_str: &str) -> Result<VaultExportData> {
+    if json_str.len() > 32 * 1024 * 1024 {
+        return Err(ZvError::TransferError(
+            "Bitwarden JSON 文件大小超过 32 MiB 安全上限".into(),
+        ));
+    }
     let bw: BwExport = serde_json::from_str(json_str)?;
     if bw.encrypted {
         return Err(ZvError::TransferError(
             "不支持直接导入 Bitwarden 加密 JSON，请导出为未加密 JSON 后再导入".into(),
+        ));
+    }
+    if bw.items.len() > 50_000 || bw.folders.len() > 50_000 {
+        return Err(ZvError::TransferError(
+            "Bitwarden JSON 中的条目或文件夹数量超过 50,000 上限".into(),
         ));
     }
 
@@ -421,7 +436,7 @@ pub fn import_bitwarden_json(json_str: &str) -> Result<VaultExportData> {
     let mut folders = Vec::with_capacity(bw.folders.len());
 
     for f in bw.folders {
-        let uuid = Uuid::parse_str(f.id.trim()).unwrap_or_else(|_| Uuid::new_v4());
+        let uuid = Uuid::new_v4();
         folder_id_map.insert(f.id, uuid);
         folders.push(Folder {
             id: uuid,
@@ -434,17 +449,14 @@ pub fn import_bitwarden_json(json_str: &str) -> Result<VaultExportData> {
 
     let mut items = Vec::with_capacity(bw.items.len());
     for raw in bw.items {
-        let item_id = raw
-            .id
-            .as_deref()
-            .and_then(|s| Uuid::parse_str(s.trim()).ok())
-            .unwrap_or_else(Uuid::new_v4);
+        let item_id = Uuid::new_v4();
         let folder_id = raw
             .folder_id
             .as_deref()
             .and_then(|fid| folder_id_map.get(fid).copied());
 
         let mut custom_fields = Vec::new();
+        let mut is_api_key = false;
         let mut api_service: Option<String> = None;
         let mut api_env: Vec<EnvEntry> = Vec::new();
         let mut ssh_passphrase: Option<String> = None;
@@ -453,11 +465,15 @@ pub fn import_bitwarden_json(json_str: &str) -> Result<VaultExportData> {
         for f in raw.fields {
             let val = f.value.unwrap_or_default();
             match f.name.as_str() {
-                "zv_api_service" => api_service = Some(val),
+                "zv_item_type" if val == "api_key" => is_api_key = true,
+                "zv_api_service" => {
+                    is_api_key = true;
+                    api_service = Some(val);
+                }
                 "zv_ssh_passphrase" => ssh_passphrase = Some(val),
                 "zv_note_content" => explicit_note_content = Some(val),
                 _ => {
-                    if f.field_type == 1 && api_service.is_some() {
+                    if f.field_type == 1 && is_api_key {
                         api_env.push(EnvEntry {
                             key: f.name,
                             value: val,
@@ -512,7 +528,7 @@ pub fn import_bitwarden_json(json_str: &str) -> Result<VaultExportData> {
                 )
             }
             2 => {
-                if api_service.is_some() {
+                if is_api_key {
                     (
                         ItemData::ApiKey {
                             service: api_service,

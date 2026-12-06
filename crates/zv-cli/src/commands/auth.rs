@@ -1,8 +1,7 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::json;
-use zeroize::Zeroizing;
 use zv_core::crypto::{
     derive_login_material, derive_recovery_material, prepare_registration,
     recover_and_reset_password, unwrap_vault_key_with_master, KdfParams, KdfPolicy,
@@ -11,31 +10,49 @@ use zv_core::crypto::{
 use crate::cli::{
     InitArgs, LoginArgs, RecoverArgs, RegisterArgs, StatusArgs, UnlockArgs,
 };
-use crate::client::{ApiClient, RecoverCompleteReq};
-use crate::commands::{obtain_password, resolve_server_url, unlock_vault_key};
+use crate::client::{validate_server_url, ApiClient, RecoverCompleteReq};
+use crate::commands::{
+    obtain_password, obtain_recovery_key, obtain_secret_value, resolve_server_url,
+    ENV_MASTER_PASSWORD,
+};
 use crate::session::{clear_session, create_session, load_vault_key_from_session};
 use crate::store::{AccountRow, LocalStore};
 
-pub fn cmd_init(store: &LocalStore, args: InitArgs) -> Result<()> {
-    store.set_server_url(&args.server)?;
-    println!("已保存同步服务端地址: {}", args.server.trim_end_matches('/'));
+pub fn cmd_init(store: &LocalStore, args: InitArgs, allow_insecure_http: bool) -> Result<()> {
+    let clean = validate_server_url(&args.server, allow_insecure_http)?;
+    store.set_server_url(&clean)?;
+    println!("已保存同步服务端地址: {clean}");
     Ok(())
 }
 
-pub async fn cmd_register(store: &mut LocalStore, args: RegisterArgs) -> Result<()> {
+pub async fn cmd_register(
+    store: &mut LocalStore,
+    data_dir: &Path,
+    args: RegisterArgs,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    if store.load_account()?.is_some() && store.count_dirty_records()? > 0 && !args.force {
+        bail!("当前本地账户存在未同步的离线变更，请先执行 `zv sync`，或传入 `--force` 确认丢弃旧缓存");
+    }
+
     let server_url = resolve_server_url(store, args.server.as_deref())?;
+    let client = ApiClient::new(&server_url, allow_insecure_http)?;
+    let need_confirm = args.password.is_none()
+        && !args.password_stdin
+        && std::env::var(ENV_MASTER_PASSWORD).is_err();
     let password = obtain_password(
         args.password.as_deref(),
+        args.password_stdin,
         "请设置主密码: ",
-        args.password.is_none() && std::env::var("ZV_MASTER_PASSWORD").is_err(),
+        need_confirm,
     )?;
 
     let kdf = KdfParams::default_production();
     let out = prepare_registration(&args.email, &password, kdf, KdfPolicy::Production)?;
 
-    let client = ApiClient::new(&server_url)?;
     let resp = client.register(&out.bundle, &args.device_name).await?;
 
+    clear_session(data_dir)?;
     let account = AccountRow {
         server_url,
         user_id: out.bundle.user_id,
@@ -48,7 +65,7 @@ pub async fn cmd_register(store: &mut LocalStore, args: RegisterArgs) -> Result<
         refresh_token: resp.refresh_token,
         last_synced_revision: 0,
     };
-    store.save_account(&account)?;
+    store.save_account(&account, true)?;
 
     if args.json {
         println!(
@@ -70,17 +87,35 @@ pub async fn cmd_register(store: &mut LocalStore, args: RegisterArgs) -> Result<
     Ok(())
 }
 
-pub async fn cmd_login(store: &mut LocalStore, args: LoginArgs) -> Result<()> {
+pub async fn cmd_login(
+    store: &mut LocalStore,
+    data_dir: &Path,
+    args: LoginArgs,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    let existing = store.load_account()?;
     let server_url = resolve_server_url(store, args.server.as_deref())?;
     let email = zv_core::crypto::canonicalize_email(&args.email)?;
-    let password = obtain_password(args.password.as_deref(), "请输入主密码: ", false)?;
+    let password = obtain_password(
+        args.password.as_deref(),
+        args.password_stdin,
+        "请输入主密码: ",
+        false,
+    )?;
 
-    let client = ApiClient::new(&server_url)?;
+    let client = ApiClient::new(&server_url, allow_insecure_http)?;
     let pre = client.prelogin(&email).await?;
     let mat = derive_login_material(&password, &pre.kdf_salt, &pre.kdf, KdfPolicy::Production)?;
     let login_resp = client
         .login(&email, &mat.auth_verifier, &args.device_name)
         .await?;
+
+    let switching = existing
+        .as_ref()
+        .is_some_and(|a| a.user_id != login_resp.user_id);
+    if switching && store.count_dirty_records()? > 0 && !args.force {
+        bail!("检测到切换账号且原本地账户存在未同步的离线变更，请先执行 `zv sync`，或传入 `--force` 确认丢弃旧缓存");
+    }
 
     // 本地即刻校验能否用派生密钥解封 VaultKey
     let _vk = unwrap_vault_key_with_master(
@@ -89,6 +124,12 @@ pub async fn cmd_login(store: &mut LocalStore, args: LoginArgs) -> Result<()> {
         &login_resp.master_wrapped_vault_key,
     )?;
 
+    clear_session(data_dir)?;
+    let preserved_revision = if switching {
+        0
+    } else {
+        existing.as_ref().map(|a| a.last_synced_revision).unwrap_or(0)
+    };
     let account = AccountRow {
         server_url,
         user_id: login_resp.user_id,
@@ -99,9 +140,9 @@ pub async fn cmd_login(store: &mut LocalStore, args: LoginArgs) -> Result<()> {
         master_wrapped_vault_key: login_resp.master_wrapped_vault_key,
         access_token: login_resp.access_token,
         refresh_token: login_resp.refresh_token,
-        last_synced_revision: 0,
+        last_synced_revision: preserved_revision,
     };
-    store.save_account(&account)?;
+    store.save_account(&account, switching)?;
 
     if args.json {
         println!(
@@ -114,14 +155,18 @@ pub async fn cmd_login(store: &mut LocalStore, args: LoginArgs) -> Result<()> {
         );
     } else {
         println!("登录成功: {} (设备 {})", account.email, account.device_id);
-        println!("提示: 请运行 `zv sync` 拉取加密密码库，运行 `zv unlock` 开启快速会话。");
+        println!("提示: 请运行 `zv sync` 拉取加密密码库，运行 `eval \"$(zv unlock --export)\"` 开启快速会话。");
     }
     Ok(())
 }
 
-pub async fn cmd_logout(store: &LocalStore, data_dir: &Path) -> Result<()> {
+pub async fn cmd_logout(
+    store: &LocalStore,
+    data_dir: &Path,
+    allow_insecure_http: bool,
+) -> Result<()> {
     let account = store.require_account()?;
-    let client = ApiClient::new(&account.server_url)?;
+    let client = ApiClient::new(&account.server_url, allow_insecure_http)?;
     let _ = client.logout(store).await;
     store.clear_tokens()?;
     clear_session(data_dir)?;
@@ -132,8 +177,15 @@ pub async fn cmd_logout(store: &LocalStore, data_dir: &Path) -> Result<()> {
 pub fn cmd_status(store: &LocalStore, data_dir: &Path, args: StatusArgs) -> Result<()> {
     let server_url = store.get_server_url()?;
     let account = store.load_account()?;
-    let unlocked = load_vault_key_from_session(data_dir)?.is_some();
-    let dirty_count = store.list_dirty_records()?.len();
+    let unlocked = account
+        .as_ref()
+        .map(|acc| {
+            load_vault_key_from_session(data_dir, acc.user_id)
+                .unwrap_or(None)
+                .is_some()
+        })
+        .unwrap_or(false);
+    let dirty_count = store.count_dirty_records()?;
     let total_local = store.list_local_records(None)?.len();
 
     if args.json {
@@ -176,13 +228,37 @@ pub fn cmd_status(store: &LocalStore, data_dir: &Path, args: StatusArgs) -> Resu
 }
 
 pub fn cmd_unlock(store: &LocalStore, data_dir: &Path, args: UnlockArgs) -> Result<()> {
-    let (_acc, vk) = unlock_vault_key(store, data_dir, args.password.as_deref())?;
-    let session_b64 = create_session(data_dir, &vk, args.ttl)?;
+    let account = store.require_account()?;
+    let vk = if let Some(vk) = load_vault_key_from_session(data_dir, account.user_id)? {
+        vk
+    } else {
+        let password = obtain_password(
+            args.password.as_deref(),
+            args.password_stdin,
+            "请输入主密码解锁密码库: ",
+            false,
+        )?;
+        let mat = zv_core::crypto::derive_login_material(
+            &password,
+            &account.kdf_salt,
+            &account.kdf,
+            KdfPolicy::Production,
+        )?;
+        unwrap_vault_key_with_master(
+            account.user_id,
+            &mat.master_wrap_key,
+            &account.master_wrapped_vault_key,
+        )?
+    };
+
+    let session_b64 = create_session(data_dir, account.user_id, &vk, args.ttl)?;
     if args.raw {
         println!("{session_b64}");
+    } else if args.export {
+        println!("export ZV_SESSION='{session_b64}'");
     } else {
-        println!("解锁成功！请在当前 Shell 执行以下命令启用会话:");
-        println!("export ZV_SESSION={session_b64}");
+        eprintln!("解锁成功！建议使用 eval \"$(zv unlock --export)\" 避免密钥落入 Shell 历史。");
+        println!("export ZV_SESSION='{session_b64}'");
     }
     Ok(())
 }
@@ -193,16 +269,32 @@ pub fn cmd_lock(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn cmd_recover(store: &LocalStore, data_dir: &Path, args: RecoverArgs) -> Result<()> {
+pub async fn cmd_recover(
+    store: &LocalStore,
+    data_dir: &Path,
+    args: RecoverArgs,
+    allow_insecure_http: bool,
+) -> Result<()> {
     let server_url = resolve_server_url(store, args.server.as_deref())?;
     let email = zv_core::crypto::canonicalize_email(&args.email)?;
-    let new_pw = match args.new_password {
-        Some(p) => Zeroizing::new(p),
-        None => obtain_password(None, "请输入新的主密码: ", true)?,
-    };
+    let recovery_key = obtain_recovery_key(
+        args.recovery_key.as_deref(),
+        args.recovery_key_file.as_deref(),
+        args.recovery_key_stdin,
+    )?;
+    let new_pw = obtain_secret_value(
+        args.new_password.as_deref(),
+        "--new-password",
+        args.new_password_stdin,
+        None,
+        "请输入新的主密码: ",
+        args.new_password.is_none() && !args.new_password_stdin,
+        "新主密码",
+        false,
+    )?;
 
-    let (rec_auth, _) = derive_recovery_material(&args.recovery_key)?;
-    let client = ApiClient::new(&server_url)?;
+    let (rec_auth, _) = derive_recovery_material(&recovery_key)?;
+    let client = ApiClient::new(&server_url, allow_insecure_http)?;
     let chal = client
         .recover_challenge(&email, &rec_auth.to_base64url())
         .await?;
@@ -210,7 +302,7 @@ pub async fn cmd_recover(store: &LocalStore, data_dir: &Path, args: RecoverArgs)
     let kdf = KdfParams::default_production();
     let (payload, _vk) = recover_and_reset_password(
         chal.user_id,
-        &args.recovery_key,
+        &recovery_key,
         &chal.recovery_wrapped_vault_key,
         &new_pw,
         kdf,

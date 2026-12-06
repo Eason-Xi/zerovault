@@ -12,6 +12,9 @@ use crate::transfer::VaultExportData;
 /// `.zvbak` 加密备份文件格式标识与版本
 pub const ZVBAK_FORMAT: &str = "zerovault-backup";
 pub const ZVBAK_VERSION: u8 = 1;
+/// 导入文件大小与条目数量保护上限（32 MiB / 50,000 条）
+const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMPORT_RECORDS: usize = 50_000;
 
 /// ZeroVault 加密备份文件 `.zvbak` 顶层结构
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +65,11 @@ pub fn import_zvbak(
     backup_password: &str,
     policy: KdfPolicy,
 ) -> Result<VaultExportData> {
+    if zvbak_json.len() > MAX_IMPORT_BYTES {
+        return Err(ZvError::TransferError(
+            "备份文件大小超过 32 MiB 安全上限".into(),
+        ));
+    }
     let file: ZvbakFile = serde_json::from_str(zvbak_json)?;
     if file.format != ZVBAK_FORMAT {
         return Err(ZvError::TransferError(format!(
@@ -86,5 +94,11 @@ pub fn import_zvbak(
     };
 
     let plaintext = decrypt_with_key(backup_key.as_bytes(), &file.envelope, &aad)?;
-    Ok(serde_json::from_slice(&plaintext)?)
+    let data: VaultExportData = serde_json::from_slice(&plaintext)?;
+    if data.items.len() > MAX_IMPORT_RECORDS || data.folders.len() > MAX_IMPORT_RECORDS {
+        return Err(ZvError::TransferError(
+            "备份文件中的条目或文件夹数量超过 50,000 上限".into(),
+        ));
+    }
+    Ok(data)
 }

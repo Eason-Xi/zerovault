@@ -1,13 +1,11 @@
-use axum::{
-    extract::{Path, State},
-    Json,
-};
+use axum::{extract::State, Json};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
+use crate::extractors::ApiPath;
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -53,16 +51,17 @@ pub struct RevokeDeviceResponse {
     pub device_id: Uuid,
 }
 
-/// 撤销指定设备会话（踢出设备后其 Access/Refresh Token 立即失效）
+/// 撤销指定设备会话（踢出设备后其 Access/Refresh Token 及活跃 WebSocket 连接立即失效）
 pub async fn revoke_device(
     State(state): State<AppState>,
     auth: AuthUser,
-    Path(device_id): Path<Uuid>,
+    ApiPath(device_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeDeviceResponse>, ApiError> {
     let ok = state.storage.revoke_device(auth.user_id, device_id).await?;
     if !ok {
         return Err(ApiError::not_found("DEVICE_NOT_FOUND", "目标设备不存在"));
     }
+    state.ws_hub.disconnect_device(auth.user_id, device_id);
     Ok(Json(RevokeDeviceResponse {
         revoked: true,
         device_id,

@@ -1,69 +1,75 @@
+use std::net::{IpAddr, SocketAddr};
+
 use axum::{
     extract::{ConnectInfo, FromRequestParts, State},
     http::{request::Parts, StatusCode},
     Json,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 use uuid::Uuid;
-use zv_core::crypto::{
-    canonicalize_email, decode_salt_b64, CipherEnvelope, KdfParams, AEAD_ALGORITHM,
-    ENVELOPE_VERSION, NONCE_LEN,
-};
+use zv_core::crypto::{canonicalize_email, decode_salt_b64, CipherEnvelope, KdfParams};
 
 use crate::auth::{
-    compute_pseudo_salt, generate_refresh_token, hash_refresh_token, AuthUser,
+    compute_pseudo_salt, generate_refresh_token, hash_refresh_token, AuthUser, ServerVerifier,
 };
 use crate::error::ApiError;
+use crate::extractors::ApiJson;
 use crate::state::AppState;
-use crate::storage::{DeviceRecord, RefreshOutcome, UserRecord};
+use crate::storage::{validate_wrapped_key_envelope, DeviceRecord, RefreshOutcome, UserRecord};
 
-/// 安全提取客户端 IP 地址（优先真实 SocketAddr，兼容测试无 ConnectInfo 场景）
+/// 安全提取客户端 IP 地址（仅当直连来源命中 ZV_TRUSTED_PROXIES 时解析 X-Forwarded-For）
 pub struct ClientIp(pub String);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<AppState> for ClientIp {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(ConnectInfo(addr)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-            return Ok(Self(addr.ip().to_string()));
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+
+        let Some(peer) = peer_ip else {
+            return Ok(Self("127.0.0.1".to_string()));
+        };
+
+        let is_trusted_proxy = state
+            .config
+            .trusted_proxies
+            .iter()
+            .any(|net| net.contains(&peer));
+
+        if is_trusted_proxy {
+            if let Some(xff) = parts
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+            {
+                for raw in xff.split(',').rev() {
+                    if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                        if !state
+                            .config
+                            .trusted_proxies
+                            .iter()
+                            .any(|net| net.contains(&ip))
+                        {
+                            return Ok(Self(ip.to_string()));
+                        }
+                    }
+                }
+            }
         }
-        Ok(Self("127.0.0.1".to_string()))
+
+        Ok(Self(peer.to_string()))
     }
 }
 
 fn norm_email(raw: &str) -> Result<String, ApiError> {
     canonicalize_email(raw).map_err(|e| ApiError::bad_request("INVALID_EMAIL", e.to_string()))
-}
-
-fn validate_envelope(env: &CipherEnvelope) -> Result<(), ApiError> {
-    if env.v != ENVELOPE_VERSION || env.alg != AEAD_ALGORITHM {
-        return Err(ApiError::bad_request(
-            "INVALID_ENVELOPE",
-            "信封版本或算法不受支持",
-        ));
-    }
-    let nonce = URL_SAFE_NO_PAD
-        .decode(env.nonce.trim())
-        .map_err(|_| ApiError::bad_request("INVALID_ENVELOPE", "信封 nonce 编码无效"))?;
-    if nonce.len() != NONCE_LEN {
-        return Err(ApiError::bad_request(
-            "INVALID_ENVELOPE",
-            "信封 nonce 必须为 24 字节",
-        ));
-    }
-    let ct = URL_SAFE_NO_PAD
-        .decode(env.ct.trim())
-        .map_err(|_| ApiError::bad_request("INVALID_ENVELOPE", "信封 ct 编码无效"))?;
-    if ct.len() < 16 {
-        return Err(ApiError::bad_request(
-            "INVALID_ENVELOPE",
-            "信封 ct 长度不足认证标签长度",
-        ));
-    }
-    Ok(())
 }
 
 fn sanitize_device_meta(device_name: Option<String>, platform: Option<String>) -> (String, String) {
@@ -93,7 +99,7 @@ pub struct PreloginResponse {
 pub async fn prelogin(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Json(req): Json<PreloginRequest>,
+    ApiJson(req): ApiJson<PreloginRequest>,
 ) -> Result<Json<PreloginResponse>, ApiError> {
     let email = norm_email(&req.email)?;
     state.rate_limiter.check_auth("prelogin", &ip, Some(&email))?;
@@ -142,7 +148,7 @@ pub struct AuthSessionResponse {
 pub async fn register(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Json(req): Json<RegisterRequest>,
+    ApiJson(req): ApiJson<RegisterRequest>,
 ) -> Result<(StatusCode, Json<AuthSessionResponse>), ApiError> {
     if !state.config.allow_registration {
         return Err(ApiError::forbidden(
@@ -165,13 +171,14 @@ pub async fn register(
             "主密码认证凭证与恢复码认证凭证不能相同",
         ));
     }
-    validate_envelope(&req.master_wrapped_vault_key)?;
-    validate_envelope(&req.recovery_wrapped_vault_key)?;
+    validate_wrapped_key_envelope(&req.master_wrapped_vault_key)?;
+    validate_wrapped_key_envelope(&req.recovery_wrapped_vault_key)?;
 
-    let auth_verifier_hash = state.verifier.hash_verifier(&req.auth_verifier)?;
+    let auth_verifier_hash = state.verifier.hash_verifier(&req.auth_verifier).await?;
     let recovery_auth_verifier_hash = state
         .verifier
-        .hash_verifier(&req.recovery_auth_verifier)?;
+        .hash_verifier(&req.recovery_auth_verifier)
+        .await?;
 
     let now = Utc::now();
     let device_id = Uuid::new_v4();
@@ -247,17 +254,19 @@ pub struct LoginResponse {
     pub master_wrapped_vault_key: CipherEnvelope,
 }
 
-/// 登录认证并签发设备会话令牌与封装后 VaultKey
+/// 登录认证并签发设备会话令牌与封装后 VaultKey（格式校验前置，杜绝 400 vs 401 账号枚举）
 pub async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Json(req): Json<LoginRequest>,
+    ApiJson(req): ApiJson<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let email = norm_email(&req.email)?;
+    // 先于查库执行格式校验，消除 400 vs 401 枚举 Oracle
+    let _ = ServerVerifier::decode_verifier_bytes(&req.auth_verifier)?;
     state.rate_limiter.check_auth("login", &ip, Some(&email))?;
 
     let Some(user) = state.storage.find_user_by_email(&email).await? else {
-        state.verifier.verify_dummy(&req.auth_verifier);
+        state.verifier.verify_dummy(&req.auth_verifier).await?;
         return Err(ApiError::unauthorized(
             "INVALID_CREDENTIALS",
             "邮箱或认证凭证无效",
@@ -266,7 +275,8 @@ pub async fn login(
 
     if !state
         .verifier
-        .verify_verifier(&req.auth_verifier, &user.auth_verifier_hash)?
+        .verify_verifier(&req.auth_verifier, &user.auth_verifier_hash)
+        .await?
     {
         return Err(ApiError::unauthorized(
             "INVALID_CREDENTIALS",
@@ -316,11 +326,11 @@ pub struct RefreshRequest {
     pub refresh_token: String,
 }
 
-/// Refresh Token 轮换；若检测到旧 token 重放则立即撤销该设备会话
+/// Refresh Token 轮换；若检测到旧 token 重放则立即撤销该设备会话并断开其活跃 WebSocket
 pub async fn refresh(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Json(req): Json<RefreshRequest>,
+    ApiJson(req): ApiJson<RefreshRequest>,
 ) -> Result<Json<AuthSessionResponse>, ApiError> {
     state.rate_limiter.check_auth("refresh", &ip, None)?;
 
@@ -358,6 +368,7 @@ pub async fn refresh(
         }
         RefreshOutcome::Reused { user_id, device_id } => {
             tracing::warn!(%user_id, %device_id, "refresh_token_reuse_detected");
+            state.ws_hub.disconnect_device(user_id, device_id);
             Err(ApiError::unauthorized(
                 "REFRESH_TOKEN_REUSED",
                 "检测到刷新令牌重放，当前设备会话已被立即撤销",
@@ -375,7 +386,7 @@ pub struct LogoutResponse {
     pub revoked: bool,
 }
 
-/// 登出当前设备会话
+/// 登出当前设备会话并立即关闭其活跃 WebSocket 连接
 pub async fn logout(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -384,6 +395,7 @@ pub async fn logout(
         .storage
         .revoke_device(auth.user_id, auth.device_id)
         .await?;
+    state.ws_hub.disconnect_device(auth.user_id, auth.device_id);
     Ok(Json(LogoutResponse { revoked }))
 }
 
@@ -401,12 +413,26 @@ pub struct RotatePasswordResponse {
     pub rotated: bool,
 }
 
-/// 已登录状态下修改主密码：验证旧凭证并原子更新封装密钥，撤销其他设备会话
+/// 已登录状态下修改主密码：限流保护、验证旧凭证且新凭证不得等同恢复凭证，原子更新并踢断其他设备会话与 WS
 pub async fn rotate_password(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: AuthUser,
-    Json(req): Json<RotatePasswordRequest>,
+    ApiJson(req): ApiJson<RotatePasswordRequest>,
 ) -> Result<Json<RotatePasswordResponse>, ApiError> {
+    state
+        .rate_limiter
+        .check_auth("rotate_password", &ip, Some(&auth.user_id.to_string()))?;
+
+    let _ = ServerVerifier::decode_verifier_bytes(&req.old_auth_verifier)?;
+    let _ = ServerVerifier::decode_verifier_bytes(&req.new_auth_verifier)?;
+    req.new_kdf
+        .validate(state.config.kdf_policy)
+        .map_err(|e| ApiError::bad_request("INVALID_KDF_PARAMS", e.to_string()))?;
+    decode_salt_b64(&req.new_kdf_salt)
+        .map_err(|e| ApiError::bad_request("INVALID_KDF_SALT", e.to_string()))?;
+    validate_wrapped_key_envelope(&req.new_master_wrapped_vault_key)?;
+
     let user = state
         .storage
         .find_user_by_id(auth.user_id)
@@ -415,7 +441,8 @@ pub async fn rotate_password(
 
     if !state
         .verifier
-        .verify_verifier(&req.old_auth_verifier, &user.auth_verifier_hash)?
+        .verify_verifier(&req.old_auth_verifier, &user.auth_verifier_hash)
+        .await?
     {
         return Err(ApiError::unauthorized(
             "INVALID_CREDENTIALS",
@@ -423,14 +450,18 @@ pub async fn rotate_password(
         ));
     }
 
-    req.new_kdf
-        .validate(state.config.kdf_policy)
-        .map_err(|e| ApiError::bad_request("INVALID_KDF_PARAMS", e.to_string()))?;
-    decode_salt_b64(&req.new_kdf_salt)
-        .map_err(|e| ApiError::bad_request("INVALID_KDF_SALT", e.to_string()))?;
-    validate_envelope(&req.new_master_wrapped_vault_key)?;
+    if state
+        .verifier
+        .verify_verifier(&req.new_auth_verifier, &user.recovery_auth_verifier_hash)
+        .await?
+    {
+        return Err(ApiError::bad_request(
+            "INVALID_VERIFIER",
+            "新主密码认证凭证不能与恢复码认证凭证相同",
+        ));
+    }
 
-    let new_auth_hash = state.verifier.hash_verifier(&req.new_auth_verifier)?;
+    let new_auth_hash = state.verifier.hash_verifier(&req.new_auth_verifier).await?;
     state
         .storage
         .rotate_password_atomic(
@@ -443,6 +474,10 @@ pub async fn rotate_password(
             Utc::now(),
         )
         .await?;
+
+    state
+        .ws_hub
+        .disconnect_other_devices(auth.user_id, auth.device_id);
 
     Ok(Json(RotatePasswordResponse { rotated: true }))
 }
@@ -459,19 +494,23 @@ pub struct RecoverChallengeResponse {
     pub recovery_wrapped_vault_key: CipherEnvelope,
 }
 
-/// 恢复流程第一步：验证恢复认证凭证并返回恢复封装的 VaultKey
+/// 恢复流程第一步：前置格式校验防枚举，验证恢复凭证并返回恢复封装的 VaultKey
 pub async fn recover_challenge(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Json(req): Json<RecoverChallengeRequest>,
+    ApiJson(req): ApiJson<RecoverChallengeRequest>,
 ) -> Result<Json<RecoverChallengeResponse>, ApiError> {
     let email = norm_email(&req.email)?;
+    let _ = ServerVerifier::decode_verifier_bytes(&req.recovery_auth_verifier)?;
     state
         .rate_limiter
         .check_auth("recover_challenge", &ip, Some(&email))?;
 
     let Some(user) = state.storage.find_user_by_email(&email).await? else {
-        state.verifier.verify_dummy(&req.recovery_auth_verifier);
+        state
+            .verifier
+            .verify_dummy(&req.recovery_auth_verifier)
+            .await?;
         return Err(ApiError::unauthorized(
             "INVALID_RECOVERY_CREDENTIALS",
             "邮箱或恢复码凭证无效",
@@ -480,7 +519,11 @@ pub async fn recover_challenge(
 
     if !state
         .verifier
-        .verify_verifier(&req.recovery_auth_verifier, &user.recovery_auth_verifier_hash)?
+        .verify_verifier(
+            &req.recovery_auth_verifier,
+            &user.recovery_auth_verifier_hash,
+        )
+        .await?
     {
         return Err(ApiError::unauthorized(
             "INVALID_RECOVERY_CREDENTIALS",
@@ -509,19 +552,37 @@ pub struct RecoverCompleteResponse {
     pub recovered: bool,
 }
 
-/// 恢复流程第二步：提交新主密码认证材料，原子重置主密码并撤销所有旧会话
+/// 恢复流程第二步：前置所有格式校验防枚举，原子重置主密码并撤销全部设备及活跃 WebSocket
 pub async fn recover_complete(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    Json(req): Json<RecoverCompleteRequest>,
+    ApiJson(req): ApiJson<RecoverCompleteRequest>,
 ) -> Result<Json<RecoverCompleteResponse>, ApiError> {
     let email = norm_email(&req.email)?;
+    let _ = ServerVerifier::decode_verifier_bytes(&req.recovery_auth_verifier)?;
+    let _ = ServerVerifier::decode_verifier_bytes(&req.new_auth_verifier)?;
+    if req.new_auth_verifier.trim() == req.recovery_auth_verifier.trim() {
+        return Err(ApiError::bad_request(
+            "INVALID_VERIFIER",
+            "新主密码认证凭证不能与恢复码认证凭证相同",
+        ));
+    }
+    req.new_kdf
+        .validate(state.config.kdf_policy)
+        .map_err(|e| ApiError::bad_request("INVALID_KDF_PARAMS", e.to_string()))?;
+    decode_salt_b64(&req.new_kdf_salt)
+        .map_err(|e| ApiError::bad_request("INVALID_KDF_SALT", e.to_string()))?;
+    validate_wrapped_key_envelope(&req.new_master_wrapped_vault_key)?;
+
     state
         .rate_limiter
         .check_auth("recover_complete", &ip, Some(&email))?;
 
     let Some(user) = state.storage.find_user_by_email(&email).await? else {
-        state.verifier.verify_dummy(&req.recovery_auth_verifier);
+        state
+            .verifier
+            .verify_dummy(&req.recovery_auth_verifier)
+            .await?;
         return Err(ApiError::unauthorized(
             "INVALID_RECOVERY_CREDENTIALS",
             "邮箱或恢复码凭证无效",
@@ -530,7 +591,11 @@ pub async fn recover_complete(
 
     if !state
         .verifier
-        .verify_verifier(&req.recovery_auth_verifier, &user.recovery_auth_verifier_hash)?
+        .verify_verifier(
+            &req.recovery_auth_verifier,
+            &user.recovery_auth_verifier_hash,
+        )
+        .await?
     {
         return Err(ApiError::unauthorized(
             "INVALID_RECOVERY_CREDENTIALS",
@@ -538,14 +603,7 @@ pub async fn recover_complete(
         ));
     }
 
-    req.new_kdf
-        .validate(state.config.kdf_policy)
-        .map_err(|e| ApiError::bad_request("INVALID_KDF_PARAMS", e.to_string()))?;
-    decode_salt_b64(&req.new_kdf_salt)
-        .map_err(|e| ApiError::bad_request("INVALID_KDF_SALT", e.to_string()))?;
-    validate_envelope(&req.new_master_wrapped_vault_key)?;
-
-    let new_auth_hash = state.verifier.hash_verifier(&req.new_auth_verifier)?;
+    let new_auth_hash = state.verifier.hash_verifier(&req.new_auth_verifier).await?;
     state
         .storage
         .recover_password_atomic(
@@ -557,6 +615,8 @@ pub async fn recover_complete(
             Utc::now(),
         )
         .await?;
+
+    state.ws_hub.disconnect_user(user.id);
 
     Ok(Json(RecoverCompleteResponse { recovered: true }))
 }

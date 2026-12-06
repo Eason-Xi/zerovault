@@ -1,6 +1,9 @@
 use std::env;
+use std::fmt;
+use std::net::IpAddr;
 
 use anyhow::{bail, Context, Result};
+use ipnet::IpNet;
 use zv_core::crypto::KdfPolicy;
 
 /// 服务端运行环境
@@ -10,8 +13,8 @@ pub enum ServerEnv {
     Production,
 }
 
-/// 服务端配置
-#[derive(Debug, Clone)]
+/// 服务端配置（Debug 实现已脱敏隐藏敏感密钥）
+#[derive(Clone)]
 pub struct ServerConfig {
     pub env: ServerEnv,
     pub bind_addr: String,
@@ -19,12 +22,39 @@ pub struct ServerConfig {
     pub jwt_secret: Option<Vec<u8>>,
     pub prelogin_pepper: Option<Vec<u8>>,
     pub cors_origins: Vec<String>,
+    pub trusted_proxies: Vec<IpNet>,
     pub allow_registration: bool,
     pub rate_limit_per_min: u32,
     pub access_token_ttl_secs: i64,
     pub refresh_token_ttl_days: i64,
     pub kdf_policy: KdfPolicy,
     pub fast_server_hash: bool,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("env", &self.env)
+            .field("bind_addr", &self.bind_addr)
+            .field("db_path", &self.db_path)
+            .field(
+                "jwt_secret",
+                &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "prelogin_pepper",
+                &self.prelogin_pepper.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cors_origins", &self.cors_origins)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("allow_registration", &self.allow_registration)
+            .field("rate_limit_per_min", &self.rate_limit_per_min)
+            .field("access_token_ttl_secs", &self.access_token_ttl_secs)
+            .field("refresh_token_ttl_days", &self.refresh_token_ttl_days)
+            .field("kdf_policy", &self.kdf_policy)
+            .field("fast_server_hash", &self.fast_server_hash)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -60,6 +90,8 @@ impl ServerConfig {
             .map(ToString::to_string)
             .collect();
 
+        let trusted_proxies = parse_trusted_proxies(&env::var("ZV_TRUSTED_PROXIES").unwrap_or_default())?;
+
         let allow_registration = match env::var("ZV_ALLOW_REGISTRATION") {
             Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"),
             Err(_) => true,
@@ -80,6 +112,7 @@ impl ServerConfig {
             jwt_secret,
             prelogin_pepper,
             cors_origins,
+            trusted_proxies,
             allow_registration,
             rate_limit_per_min: rate_limit_per_min.max(1),
             access_token_ttl_secs: 900,
@@ -99,6 +132,7 @@ impl ServerConfig {
             jwt_secret: Some(b"test-jwt-secret-key-at-least-32-bytes-long".to_vec()),
             prelogin_pepper: Some(b"test-prelogin-pepper-key-at-least-32bytes".to_vec()),
             cors_origins: vec!["http://localhost:5173".to_string()],
+            trusted_proxies: Vec::new(),
             allow_registration: true,
             rate_limit_per_min,
             access_token_ttl_secs: 900,
@@ -107,6 +141,20 @@ impl ServerConfig {
             fast_server_hash: true,
         }
     }
+}
+
+fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpNet>> {
+    let mut nets = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(net) = entry.parse::<IpNet>() {
+            nets.push(net);
+        } else if let Ok(ip) = entry.parse::<IpAddr>() {
+            nets.push(IpNet::from(ip));
+        } else {
+            bail!("ZV_TRUSTED_PROXIES 包含无效 IP 或 CIDR 网段: '{entry}'");
+        }
+    }
+    Ok(nets)
 }
 
 fn parse_secret_env(var_name: &str) -> Result<Option<Vec<u8>>> {

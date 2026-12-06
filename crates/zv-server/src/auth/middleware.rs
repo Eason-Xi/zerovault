@@ -7,11 +7,12 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// 已验证且设备未被撤销的当前认证上下文
+/// 已验证且设备未被撤销的当前认证上下文（含 JWT 到期时间）
 #[derive(Debug, Clone, Copy)]
 pub struct AuthUser {
     pub user_id: Uuid,
     pub device_id: Uuid,
+    pub exp: i64,
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -36,9 +37,9 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
-/// 供 HTTP 中间件与 WebSocket `?token=` 查询参数复用的核心认证逻辑
+/// 核心 Token 验证逻辑（同时供 HTTP 中间件与 WebSocket 首帧/Header 认证复用）
 pub async fn authenticate_token(state: &AppState, token: &str) -> Result<AuthUser, ApiError> {
-    let (user_id, device_id) = state.jwt.verify(token)?;
+    let (user_id, device_id, exp) = state.jwt.verify_with_exp(token)?;
     let device = state
         .storage
         .get_device(device_id)
@@ -52,5 +53,9 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> Result<AuthUse
         ));
     }
 
-    Ok(AuthUser { user_id, device_id })
+    Ok(AuthUser {
+        user_id,
+        device_id,
+        exp,
+    })
 }
