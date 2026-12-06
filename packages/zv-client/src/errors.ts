@@ -80,6 +80,7 @@ export const API_ERROR_MESSAGES_ZH: Record<string, string> = {
   INVALID_RECOVERY_CREDENTIALS: '邮箱或恢复码无效，请检查后重试',
   INVALID_REFRESH_TOKEN: '刷新令牌无效或已过期，请重新登录',
   REFRESH_TOKEN_REUSED: '检测到刷新令牌重放异常，该设备会话已被安全吊销',
+  INVALID_REGISTRATION_CODE: '注册邀请码缺失或无效',
   REGISTRATION_DISABLED: '当前服务端已关闭新用户注册',
   ORIGIN_NOT_ALLOWED: '当前来源（Origin）未被服务端允许访问',
   NOT_FOUND: '请求的资源或接口不存在',

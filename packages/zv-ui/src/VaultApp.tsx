@@ -39,11 +39,13 @@ import { Sidebar, type VaultFilter } from './views/Sidebar.js';
 import { TransferModal } from './views/TransferModal.js';
 
 export interface VaultAppProps {
+  invitationServerUrl?: string;
   session: VaultSession;
   platform?: PlatformAdapter;
 }
 
 export interface ZeroVaultAppProps {
+  invitationServerUrl?: string;
   crypto: CryptoProvider;
   storage: StorageProvider;
   defaultServerUrl?: string;
@@ -77,7 +79,7 @@ function getFilterTitle(
 /**
  * ZeroVault 核心密码库完整工作台组件（Web PWA 与 Tauri 桌面端共享）
  */
-export function VaultApp({ session, platform: platformProp }: VaultAppProps) {
+export function VaultApp({ session, invitationServerUrl, platform: platformProp }: VaultAppProps) {
   const platform = useMemo(
     () => platformProp ?? createWebPlatformAdapter(),
     [platformProp],
@@ -320,6 +322,7 @@ export function VaultApp({ session, platform: platformProp }: VaultAppProps) {
         session={session}
         platform={platform}
         initialServerUrl={snapshot.serverUrl}
+        invitationServerUrl={invitationServerUrl}
         sessionNotice={snapshot.sessionNotice}
         onDismissNotice={() => session.clearSessionNotice()}
         onRegisteredWithRecoveryKey={(recoveryKey, email) =>
@@ -677,6 +680,7 @@ export function ZeroVaultApp({
   crypto,
   storage,
   defaultServerUrl,
+  invitationServerUrl,
   platform: platformProp,
 }: ZeroVaultAppProps) {
   const platform = useMemo(
@@ -736,5 +740,5 @@ export function ZeroVaultApp({
     );
   }
 
-  return <VaultApp session={session} platform={platform} />;
+  return <VaultApp session={session} platform={platform} invitationServerUrl={invitationServerUrl} />;
 }

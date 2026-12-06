@@ -24,6 +24,7 @@ pub struct ServerConfig {
     pub cors_origins: Vec<String>,
     pub trusted_proxies: Vec<IpNet>,
     pub allow_registration: bool,
+    pub registration_code: Option<Vec<u8>>,
     pub rate_limit_per_min: u32,
     pub access_token_ttl_secs: i64,
     pub refresh_token_ttl_days: i64,
@@ -72,6 +73,7 @@ impl ServerConfig {
 
         let jwt_secret = parse_secret_env("ZV_JWT_SECRET")?;
         let prelogin_pepper = parse_secret_env("ZV_PRELOGIN_PEPPER")?;
+        let registration_code = parse_secret_env("ZV_REGISTRATION_CODE")?;
 
         if server_env == ServerEnv::Production {
             if jwt_secret.is_none() {
@@ -114,6 +116,7 @@ impl ServerConfig {
             cors_origins,
             trusted_proxies,
             allow_registration,
+            registration_code,
             rate_limit_per_min: rate_limit_per_min.max(1),
             access_token_ttl_secs: 900,
             refresh_token_ttl_days: 30,
@@ -134,6 +137,7 @@ impl ServerConfig {
             cors_origins: vec!["http://localhost:5173".to_string()],
             trusted_proxies: Vec::new(),
             allow_registration: true,
+            registration_code: None,
             rate_limit_per_min,
             access_token_ttl_secs: 900,
             refresh_token_ttl_days: 30,

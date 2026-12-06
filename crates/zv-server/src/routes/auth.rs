@@ -120,6 +120,7 @@ pub async fn prelogin(
 
 #[derive(Deserialize)]
 pub struct RegisterRequest {
+    pub registration_code: Option<String>,
     pub user_id: Uuid,
     pub email: String,
     pub kdf: KdfParams,
@@ -159,6 +160,17 @@ pub async fn register(
 
     let email = norm_email(&req.email)?;
     state.rate_limiter.check_auth("register", &ip, Some(&email))?;
+
+    if let Some(expected) = &state.config.registration_code {
+        use subtle::ConstantTimeEq;
+        let provided = req.registration_code.as_deref().unwrap_or_default();
+        if !bool::from(expected.as_slice().ct_eq(provided.as_bytes())) {
+            return Err(ApiError::forbidden(
+                "INVALID_REGISTRATION_CODE",
+                "注册邀请码缺失或无效",
+            ));
+        }
+    }
 
     req.kdf
         .validate(state.config.kdf_policy)

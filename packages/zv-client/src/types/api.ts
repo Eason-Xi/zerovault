@@ -21,6 +21,7 @@ export interface PreloginResponse {
 }
 
 export interface RegisterRequest {
+  registration_code?: string;
   user_id: string;
   email: string;
   kdf: KdfParams;

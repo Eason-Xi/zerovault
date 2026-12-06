@@ -29,6 +29,7 @@ services:
       ZV_TRUSTED_PROXIES: ${ZV_TRUSTED_PROXIES:-}
       ZV_ALLOW_REGISTRATION: ${ZV_ALLOW_REGISTRATION:-true}
       ZV_RATE_LIMIT_PER_MIN: ${ZV_RATE_LIMIT_PER_MIN:-30}
+      ZV_REGISTRATION_CODE: ${ZV_REGISTRATION_CODE:-}
       RUST_LOG: ${RUST_LOG:-zv_server=info}
     volumes:
       - zerovault_data:/data

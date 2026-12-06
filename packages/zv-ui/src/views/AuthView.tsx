@@ -19,6 +19,7 @@ export interface AuthViewProps {
   session: VaultSession;
   platform: PlatformAdapter;
   initialServerUrl: string;
+  invitationServerUrl?: string;
   sessionNotice: string | null;
   onDismissNotice: () => void;
   onRegisteredWithRecoveryKey: (recoveryKeyFormatted: string, email: string) => void;
@@ -32,6 +33,7 @@ export function AuthView({
   session,
   platform,
   initialServerUrl,
+  invitationServerUrl,
   sessionNotice,
   onDismissNotice,
   onRegisteredWithRecoveryKey,
@@ -47,6 +49,9 @@ export function AuthView({
   }>({ status: 'idle' });
 
   const [email, setEmail] = useState('');
+  const [registrationCode, setRegistrationCode] = useState('');
+  const requiresRegistrationCode =
+    mode === 'register' && serverUrl.trim().replace(/\/+$/, '') === invitationServerUrl;
   const [masterPassword, setMasterPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
@@ -114,6 +119,7 @@ export function AuthView({
       } else if (mode === 'register') {
         const res = await session.register({
           serverUrl,
+          registrationCode: requiresRegistrationCode ? registrationCode.trim() : undefined,
           email,
           masterPassword,
           deviceName: platform.deviceName,
@@ -356,6 +362,21 @@ export function AuthView({
               </button>
             </div>
           </div>
+
+          {requiresRegistrationCode ? (
+            <div>
+              <label className="zv-label" htmlFor="zv-auth-invitation">注册邀请码</label>
+              <input
+                id="zv-auth-invitation"
+                type="password"
+                required
+                autoComplete="off"
+                className="zv-input"
+                value={registrationCode}
+                onChange={(e) => setRegistrationCode(e.target.value)}
+              />
+            </div>
+          ) : null}
 
           {mode === 'register' || mode === 'recover' ? (
             <>

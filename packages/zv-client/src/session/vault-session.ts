@@ -58,6 +58,7 @@ export interface VaultSessionSnapshot {
 }
 
 export interface RegisterInput {
+  registrationCode?: string;
   serverUrl: string;
   email: string;
   masterPassword: string;
@@ -325,6 +326,7 @@ export class VaultSession {
 
     const authResp = await this.api.register({
       ...prepared.bundle,
+      registration_code: input.registrationCode,
       device_name: input.deviceName ?? 'Web Browser',
       platform: input.platform ?? 'web',
     });

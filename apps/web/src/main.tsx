@@ -25,6 +25,7 @@ createRoot(document.getElementById('root')!).render(
       crypto={crypto}
       storage={storage}
       defaultServerUrl={defaultServerUrl}
+      invitationServerUrl={import.meta.env.VITE_REQUIRE_REGISTRATION_CODE === 'true' ? defaultServerUrl : undefined}
       platform={platform}
     />
   </StrictMode>,
