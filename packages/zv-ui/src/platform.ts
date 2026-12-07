@@ -2,7 +2,7 @@
  * 跨平台宿主适配器接口
  *
  * - Web PWA：由 createWebPlatformAdapter() 实现（Browser Clipboard API / <a download> / <input type="file">）
- * - Tauri v2 Desktop：可注入原生剪贴板、系统浏览器打开、原生文件对话框与 TouchID / Windows Hello 生物识别解锁
+ * - Tauri v2 Desktop：可注入原生剪贴板、系统浏览器打开、原生文件对话框与 macOS 本机解锁
  * - Chrome MV3 Extension：可注入 chrome.tabs.create 等扩展能力
  */
 export interface PlatformAdapter {
@@ -25,12 +25,21 @@ export interface PlatformAdapter {
     name: string;
     content: string;
   } | null>;
-  /** 可选原生生物识别 / 系统钥匙串解锁入口（Tauri 桌面端等场景注入） */
-  biometricUnlock?: {
-    available: boolean;
-    label?: string;
-    unlock: () => Promise<string | null>;
-  };
+  localUnlock?: LocalUnlockAdapter;
+}
+
+export type LocalUnlockMethod = 'touch_id' | 'pin';
+
+export interface LocalUnlockAdapter {
+  status(): Promise<{
+    touchConfigured: boolean;
+    touchState: 'ready' | 'signing' | 'unavailable' | 'reenroll' | 'retry';
+    pinConfigured: boolean;
+    pinAvailable: boolean;
+  }>;
+  enable(method: LocalUnlockMethod, masterPassword: string, pin?: string, confirmation?: string): Promise<void>;
+  disable(method: LocalUnlockMethod, masterPassword?: string): Promise<void>;
+  unlock(method: LocalUnlockMethod, pin?: string): Promise<void>;
 }
 
 function detectWebDeviceName(): string {

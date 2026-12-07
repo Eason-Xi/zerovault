@@ -44,6 +44,9 @@ pub enum AadContext<'a> {
         record_id: Uuid,
         scope: RecordScope,
     },
+    LocalPin {
+        scope: &'a str,
+    },
     BackupPayload {
         kdf_salt_b64: &'a str,
         m_cost_kib: u32,
@@ -69,15 +72,14 @@ impl<'a> AadContext<'a> {
             } => {
                 format!("zv:v1|record:{scope}|u:{user_id}|r:{record_id}")
             }
+            Self::LocalPin { scope } => format!("zv:v1|local-pin|scope:{scope}"),
             Self::BackupPayload {
                 kdf_salt_b64,
                 m_cost_kib,
                 t_cost,
                 p_cost,
             } => {
-                format!(
-                    "zv:v1|backup|salt:{kdf_salt_b64}|m:{m_cost_kib}|t:{t_cost}|p:{p_cost}"
-                )
+                format!("zv:v1|backup|salt:{kdf_salt_b64}|m:{m_cost_kib}|t:{t_cost}|p:{p_cost}")
             }
         };
         formatted.into_bytes()

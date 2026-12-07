@@ -277,3 +277,68 @@ describe('VaultSession 状态机、内存清理、离线解锁与剪贴板倒计
     expect(selfEnv.session.getSnapshot().sessionNotice).toBeNull();
   });
 });
+
+test('锁定期间拒绝旧原生授权，空闲锁定销毁当前会话句柄', async () => {
+  const crypto = await WasmCryptoProvider.create();
+  const storage = new MemoryStorage();
+  const serverUrl = 'http://mock-server';
+  const session = new VaultSession({
+    crypto,
+    storage,
+    defaultServerUrl: serverUrl,
+    clearNativeSession: async () => {},
+    fetchFn: async (input, init) => {
+      if (String(input).endsWith('/auth/register')) {
+        return jsonRes(201, {
+          user_id: JSON.parse(String(init?.body)).user_id,
+          device_id: generateUuid(),
+          access_token: 'test-access',
+          expires_in: 900,
+          refresh_token: 'test-refresh',
+          refresh_expires_at: '2099-01-01T00:00:00Z',
+        });
+      }
+      return jsonRes(200, { latest_revision: 0, records: [] });
+    },
+  });
+  await session.initialize();
+  await session.register({ serverUrl, email: 'native@example.com', masterPassword: 'synthetic-master' });
+  await session.lock();
+
+  let reply!: (handle: string) => void;
+  let started!: () => void;
+  const authentication = new Promise<string>((resolve) => { reply = resolve; });
+  const didStart = new Promise<void>((resolve) => { started = resolve; });
+  const pending = session.unlockWithNative(() => {
+    started();
+    return authentication;
+  });
+  await didStart;
+  await session.lock();
+  reply('native:expired');
+  await expect(pending).rejects.toThrow('会话已变化');
+  expect(session.getSnapshot().status).toBe('locked');
+  expect(session.inspectVaultKeyBufferForTesting()).toBeNull();
+
+  await session.unlockWithNative(async () => 'native:current');
+  expect(session.getSnapshot().status).toBe('unlocked');
+  expect(session.inspectVaultKeyBufferForTesting()).toBeNull();
+
+  const autoLocked = new Promise<void>((resolve) => {
+    const unsubscribe = session.subscribe(() => {
+      if (session.getSnapshot().status === 'locked') {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
+  await session.updatePreferences({ autoLockMinutes: 1 / 600 });
+  await autoLocked;
+  expect(session.getSnapshot().status).toBe('locked');
+  expect(session.inspectVaultKeyBufferForTesting()).toBeNull();
+  await session.updatePreferences({ autoLockMinutes: 0 });
+
+  await session.unlock('synthetic-master');
+  expect(session.getSnapshot().status).toBe('unlocked');
+  await session.lock();
+});

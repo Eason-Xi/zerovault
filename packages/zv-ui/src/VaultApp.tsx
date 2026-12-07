@@ -600,6 +600,7 @@ export function VaultApp({ session, invitationServerUrl, platform: platformProp 
         {activeModal === 'settings' ? (
           <SettingsModal
             session={session}
+            localUnlock={platform.localUnlock}
             email={snapshot.account?.email ?? ''}
             serverUrl={snapshot.serverUrl}
             autoLockMinutes={snapshot.preferences.autoLockMinutes}
