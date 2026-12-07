@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "workspaces": [
-    "packages/*",
+    "packages/zv-client",
+    "packages/zv-ui",
     "apps/*"
   ],
   "scripts": {
