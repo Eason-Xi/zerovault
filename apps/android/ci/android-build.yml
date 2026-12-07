@@ -36,6 +36,8 @@ jobs:
         with:
           gradle-version: '8.9'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: 安装 Android 构建组件
         run: |
           sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
@@ -47,6 +49,7 @@ jobs:
           cargo build --manifest-path apps/android/rust/Cargo.toml --locked
       - name: 测试 Kotlin 并构建 APK
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           apps/android/scripts/build-rust-android.sh
           gradle -p apps/android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
       - name: 检查原生库并签署试装包
