@@ -225,7 +225,7 @@ OSStatus zv_pin_status(const char *scope) {
     @autoreleasepool {
         NSMutableDictionary *q = pinQuery(scope);
         if (!q) return errSecMissingEntitlement;
-    q[(__bridge id)kSecReturnAttributes] = @YES;
+        q[(__bridge id)kSecReturnAttributes] = @YES;
         CFTypeRef result = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)q, &result);
         if (result) CFRelease(result);

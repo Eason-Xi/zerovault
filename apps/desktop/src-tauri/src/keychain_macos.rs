@@ -1,7 +1,9 @@
 use std::{
     ffi::{c_char, c_void, CString},
-    fs::File,
-    os::fd::AsRawFd,
+    fs::{File, OpenOptions},
+    io::ErrorKind,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::Path,
 };
 
 use chrono::{DateTime, Utc};
@@ -105,16 +107,35 @@ fn require_session(account: &AccountMeta) -> DesktopResult<()> {
     Ok(())
 }
 
-// DB 文件仅用于本机进程间互斥。配额和凭据均由钥匙串持久化。
+// 独立文件负责进程互斥，避免与 SQLite 在库文件上的锁重叠。
 fn operation_lock(state: &AppState) -> DesktopResult<File> {
-    let file = File::open(state.store.db_path()).map_err(|_| unsupported())?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(DesktopError::new(
+    let directory = state.store.db_path().parent().ok_or_else(unsupported)?;
+    acquire_operation_lock(&directory.join("local-unlock.lock"))
+}
+
+fn acquire_operation_lock(path: &Path) -> DesktopResult<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| unsupported())?;
+    if !file.metadata().map_err(|_| unsupported())?.is_file() {
+        return Err(unsupported());
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    match std::io::Error::last_os_error().kind() {
+        ErrorKind::WouldBlock => Err(DesktopError::new(
             "LOCAL_UNLOCK_RETRY",
             "另一项本机认证正在进行，请稍后重试",
-        ));
+        )),
+        _ => Err(unsupported()),
     }
-    Ok(file)
 }
 
 pub fn status(state: &AppState) -> DesktopResult<LocalUnlockStatus> {
@@ -447,6 +468,17 @@ fn pin_locked() -> DesktopError {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn operation_lock_excludes_other_descriptors_until_released() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("local-unlock.lock");
+        let first = acquire_operation_lock(&path).unwrap();
+        let error = acquire_operation_lock(&path).unwrap_err();
+        assert_eq!(error.code, "LOCAL_UNLOCK_RETRY");
+        drop(first);
+        assert!(acquire_operation_lock(&path).is_ok());
+    }
 
     #[test]
     fn validates_pin_and_keeps_leading_zero() {
