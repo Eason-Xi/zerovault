@@ -27,6 +27,7 @@ export default defineConfig({
       input: {
         popup: path.resolve(extensionRoot, 'popup.html'),
         options: path.resolve(extensionRoot, 'options.html'),
+        offscreen: path.resolve(extensionRoot, 'offscreen.html'),
       },
     },
   },

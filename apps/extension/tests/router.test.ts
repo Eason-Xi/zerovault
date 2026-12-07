@@ -184,7 +184,7 @@ describe('Background 消息路由安全隔离与最小返回原则', () => {
       expect(rawJson).not.toContain('JBSWY3DPEHPK3PXP');
     }
 
-    // 仅用户显式点击触发填充后才返回该单条凭据
+    // 仅用户显式点击触发填充后才返回该单条凭据，且必须携带 expectedOrigin（FIN-03）
     const fillResp = await router(
       { type: 'CS_REQUEST_FILL_CREDENTIAL', itemId: ghItem.id },
       {
@@ -199,7 +199,65 @@ describe('Background 消息路由安全隔离与最小返回原则', () => {
       const payload = fillResp.data as FillCredentialPayload;
       expect(payload.username).toBe('octocat');
       expect(payload.password).toBe('GhSecretPassword!99');
+      expect(payload.expectedOrigin).toBe('https://github.com');
       expect(payload.totpCode).toMatch(/^\d{6}$/);
     }
+  });
+
+  test('注册链路兼容可选受邀注册码 registration_code 字段并写入请求体', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/register')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            user_id: body['user_id'],
+            device_id: 'dev-invite-1',
+            access_token: 'acc-1',
+            expires_in: 900,
+            refresh_token: 'ref-1',
+            refresh_expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ status: 'ok', version: '0.1.0' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const engine = new ExtensionVaultEngine({
+      crypto: createRealWasmCrypto(),
+      storage: new ChromeStorageProvider(createMemoryStorageArea()),
+      sessionStore: new SessionVaultKeyStore(createMemorySessionArea()),
+      alarms: createMockAlarms(),
+      fetchFn: mockFetch,
+    });
+    const router = createMessageRouter({
+      engine,
+      getRuntimeId: () => RUNTIME_ID,
+      getExtensionBaseUrl: () => `chrome-extension://${RUNTIME_ID}/`,
+      getActiveTab: async () => ({ tabId: null, url: '', title: '' }),
+      getTabById: async () => null,
+      sendCommandToTab: async () => true,
+    });
+
+    const resp = await router(
+      {
+        type: 'EXT_REGISTER',
+        serverUrl: 'https://zerovault.aiwfg.cc',
+        email: 'invitee@example.com',
+        masterPassword: 'InviteMasterPassword#2026',
+        registrationCode: 'INVITE-2026-XYZ',
+      },
+      { id: RUNTIME_ID, url: `chrome-extension://${RUNTIME_ID}/popup.html` },
+    );
+
+    expect(resp.ok).toBe(true);
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.['registration_code']).toBe('INVITE-2026-XYZ');
   });
 });

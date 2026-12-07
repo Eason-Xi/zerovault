@@ -186,10 +186,26 @@ export async function handleContextMenuClick(
     return;
   }
   if (menuId === CONTEXT_MENU_IDS.GEN_AND_COPY) {
-    if (!tab?.id) return;
     const snap = await engine.buildStateSnapshot();
     const clearSecs = snap.preferences.clipboardClearSeconds;
     const password = await engine.generatePassword();
+
+    // FIN-02: 优先通过后台 Offscreen / 背景页直接写入并托管 SHA-256 自动清理（不向网页泄露明文）
+    const bgCopy = await engine.copyTextWithAutoClear(password, '强密码', clearSecs);
+    if (bgCopy.written) {
+      if (tab?.id) {
+        await sendCommandToTab(tab.id, {
+          type: 'BG_CMD_COPY_TEXT',
+          text: '',
+          label: clearSecs > 0 ? `强密码（${clearSecs} 秒后自动清空）` : '强密码',
+          clearSeconds: clearSecs,
+        });
+      }
+      return;
+    }
+
+    // 若后台无直接写入能力（例如部分受限 Firefox 上下文），降级由活跃标签页写入并统一由后台托管 SHA-256 清理
+    if (!tab?.id) return;
     const sent = await sendCommandToTab(tab.id, {
       type: 'BG_CMD_COPY_TEXT',
       text: password,
@@ -197,7 +213,11 @@ export async function handleContextMenuClick(
       clearSeconds: clearSecs,
     });
     if (sent && clearSecs > 0) {
-      await engine.scheduleClipboardClear(clearSecs);
+      await engine.scheduleClipboardClear({
+        digestHex: bgCopy.digestHex,
+        clearSeconds: clearSecs,
+        label: '强密码',
+      });
     }
   }
 }

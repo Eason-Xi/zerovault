@@ -1,3 +1,4 @@
 dist/
 dist-firefox/
+*.zip
 node_modules/

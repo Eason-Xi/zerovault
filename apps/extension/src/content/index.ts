@@ -5,7 +5,7 @@ import type {
   FillCredentialPayload,
 } from '../types/messages.js';
 import { type DetectedAuthForm, detectAuthForms } from './detector.js';
-import { fillAuthForm, fillGeneratedPassword } from './filler.js';
+import { fillAuthFormForOrigin, fillGeneratedPassword } from './filler.js';
 import { ZeroVaultShadowUi } from './shadow-ui.js';
 
 function isTopHttpContext(): boolean {
@@ -29,7 +29,6 @@ function bootContentScript(): void {
   let lastNotifiedKey = '';
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
   let lastPromptForm: DetectedAuthForm | null = null;
-  let copyClearTimer: ReturnType<typeof setTimeout> | null = null;
 
   const ui = new ZeroVaultShadowUi({
     onSelectCredential: async (itemId, form) => {
@@ -38,11 +37,15 @@ function bootContentScript(): void {
           type: 'CS_REQUEST_FILL_CREDENTIAL',
           itemId,
         });
-        if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) {
+        if (window.location.origin !== payload.expectedOrigin) {
           ui.showToast('页面来源已变更，已取消自动填充');
           return;
         }
-        fillAuthForm(form, payload);
+        const outcome = fillAuthFormForOrigin(form, payload, window.location.origin);
+        if (outcome.originMismatch) {
+          ui.showToast('页面来源已变更，已取消自动填充');
+          return;
+        }
         lastPromptForm = form;
       } catch (err) {
         ui.showToast(err instanceof Error ? err.message : '自动填充失败');
@@ -252,7 +255,7 @@ function bootContentScript(): void {
 
     if (cmd.type === 'BG_CMD_FILL_CREDENTIAL') {
       const payload = cmd.payload as FillCredentialPayload;
-      if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) {
+      if (window.location.origin !== payload.expectedOrigin) {
         ui.showToast('页面来源已变更，已取消自动填充');
         return;
       }
@@ -261,7 +264,11 @@ function bootContentScript(): void {
         ui.showToast('当前页面未检测到可填充的登录表单');
         return;
       }
-      const outcome = fillAuthForm(form, payload);
+      const outcome = fillAuthFormForOrigin(form, payload, window.location.origin);
+      if (outcome.originMismatch) {
+        ui.showToast('页面来源已变更，已取消自动填充');
+        return;
+      }
       if (outcome.filledUsername || outcome.filledPassword || outcome.filledOtp) {
         lastPromptForm = form;
         ui.closePopover();
@@ -280,21 +287,20 @@ function bootContentScript(): void {
     }
 
     if (cmd.type === 'BG_CMD_COPY_TEXT') {
+      // 若后台已通过 Offscreen 完成写入（text 为空串），仅展示成功提示；否则在页面侧降级写入并交由后台统一清理
+      if (!cmd.text) {
+        ui.showToast(`已复制${cmd.label}`);
+        return;
+      }
       if (navigator.clipboard?.writeText) {
         void navigator.clipboard
           .writeText(cmd.text)
           .then(() => {
-            ui.showToast(`已复制${cmd.label}`);
-            if (copyClearTimer) {
-              clearTimeout(copyClearTimer);
-              copyClearTimer = null;
-            }
-            if (cmd.clearSeconds && cmd.clearSeconds > 0) {
-              copyClearTimer = setTimeout(() => {
-                copyClearTimer = null;
-                void navigator.clipboard?.writeText('').catch(() => {});
-              }, cmd.clearSeconds * 1000);
-            }
+            ui.showToast(
+              cmd.clearSeconds && cmd.clearSeconds > 0
+                ? `已复制${cmd.label}（${cmd.clearSeconds} 秒后自动清空）`
+                : `已复制${cmd.label}`,
+            );
           })
           .catch(() => ui.showToast('复制失败，请手动在弹窗中生成'));
       }
@@ -302,10 +308,6 @@ function bootContentScript(): void {
     }
 
     if (cmd.type === 'BG_CMD_CLEAR_CLIPBOARD') {
-      if (copyClearTimer) {
-        clearTimeout(copyClearTimer);
-        copyClearTimer = null;
-      }
       if (navigator.clipboard?.writeText) {
         void navigator.clipboard
           .writeText('')

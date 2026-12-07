@@ -20,6 +20,30 @@ if (target !== 'chromium' && target !== 'firefox') {
 const outDirName = target === 'firefox' ? 'dist-firefox' : 'dist';
 const outDir = path.resolve(extRoot, outDirName);
 
+function resolveInjectedDefaultServerUrl() {
+  const raw = (process.env.VITE_DEFAULT_SERVER_URL ?? '').trim().replace(/\/+$/, '');
+  if (!raw) {
+    return 'http://127.0.0.1:8080';
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    console.error(`[extension-build] 非法的 VITE_DEFAULT_SERVER_URL: ${raw}`);
+    process.exit(1);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    console.error(`[extension-build] VITE_DEFAULT_SERVER_URL 仅支持 http/https: ${raw}`);
+    process.exit(1);
+  }
+  return raw;
+}
+
+const defaultServerUrl = resolveInjectedDefaultServerUrl();
+const sharedDefine = {
+  'import.meta.env.VITE_DEFAULT_SERVER_URL': JSON.stringify(defaultServerUrl),
+};
+
 /**
  * 阻止 Vite/Rollup 将 new URL('...zv_wasm_bg.wasm', import.meta.url) 内联为 base64 或生成重复副本；
  * 扩展后台运行时通过 chrome.runtime.getURL('zv_wasm_bg.wasm') 直接加载根目录 zv_wasm_bg.wasm。
@@ -56,16 +80,27 @@ if (!fs.existsSync(wasmBinaryPath) || !fs.existsSync(wasmGluePath)) {
 }
 
 async function runBuild() {
-  console.log(`[extension-build] 开始构建 ZeroVault 扩展 (${target}) -> ${outDirName}/`);
+  console.log(
+    `[extension-build] 开始构建 ZeroVault 扩展 (${target}) -> ${outDirName}/ (默认服务端: ${defaultServerUrl})`,
+  );
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
-  // Pass 1: Popup & Options React 页面
+  // Pass 1: Popup & Options React 页面（Chromium 同步打包最小化 offscreen.html）
+  const pageInputs = {
+    popup: path.resolve(extRoot, 'popup.html'),
+    options: path.resolve(extRoot, 'options.html'),
+    ...(target === 'chromium'
+      ? { offscreen: path.resolve(extRoot, 'offscreen.html') }
+      : {}),
+  };
+
   await build({
     configFile: false,
     root: extRoot,
     base: './',
     publicDir: false,
+    define: sharedDefine,
     plugins: [react(), preventWasmInlinePlugin()],
     resolve: {
       alias: {
@@ -78,10 +113,7 @@ async function runBuild() {
       emptyOutDir: true,
       sourcemap: false,
       rollupOptions: {
-        input: {
-          popup: path.resolve(extRoot, 'popup.html'),
-          options: path.resolve(extRoot, 'options.html'),
-        },
+        input: pageInputs,
         output: {
           entryFileNames: 'assets/[name]-[hash].js',
           chunkFileNames: 'assets/[name]-[hash].js',
@@ -97,6 +129,7 @@ async function runBuild() {
     root: extRoot,
     base: './',
     publicDir: false,
+    define: sharedDefine,
     plugins: [preventWasmInlinePlugin()],
     resolve: {
       alias: {

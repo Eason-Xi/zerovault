@@ -46,12 +46,17 @@ function verifyNoInlineScripts(htmlRelPath) {
   const html = fs.readFileSync(full, 'utf8');
   const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   for (const [, attrs, body] of scriptTags) {
-    const hasSrc = /\bsrc\s*=/i.test(attrs);
-    if (!hasSrc && body.trim().length > 0) {
+    const srcMatch = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+    if (!srcMatch && body.trim().length > 0) {
       fail(`${htmlRelPath} 检测到内联 <script>，违反 MV3 CSP！`);
     }
-    if (/\bsrc\s*=\s*["']https?:\/\//i.test(attrs)) {
-      fail(`${htmlRelPath} 检测到远程脚本加载，违反 MV3 CSP！`);
+    if (srcMatch) {
+      const srcVal = srcMatch[1];
+      if (/^https?:\/\//i.test(srcVal)) {
+        fail(`${htmlRelPath} 检测到远程脚本加载，违反 MV3 CSP！`);
+      }
+      const normalized = srcVal.replace(/^\.\//, '').replace(/^\//, '');
+      assertFileExists(normalized);
     }
   }
   if (/\son(?:click|load|submit|change|input|error)\s*=/i.test(html)) {
@@ -81,9 +86,13 @@ if (
 }
 
 let bgRelPath;
+const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
 if (target === 'firefox') {
   if (!manifest.browser_specific_settings?.gecko?.id) {
     fail('Firefox manifest 缺少 browser_specific_settings.gecko.id');
+  }
+  if (permissions.includes('offscreen')) {
+    fail('Firefox manifest 不得声明 Chromium 专属的 offscreen 权限');
   }
   for (const bgScript of manifest.background?.scripts ?? []) {
     assertFileExists(bgScript);
@@ -91,6 +100,9 @@ if (target === 'firefox') {
   bgRelPath = manifest.background?.scripts?.[0] ?? 'background.js';
   assertFileExists(manifest.options_ui?.page ?? '');
 } else {
+  if (!permissions.includes('offscreen')) {
+    fail('Chromium manifest 缺少后台剪贴板清理所需的 offscreen 权限');
+  }
   bgRelPath = manifest.background?.service_worker ?? '';
   assertFileExists(bgRelPath);
   assertFileExists(manifest.options_page ?? '');
@@ -133,7 +145,12 @@ for (const cs of manifest.content_scripts ?? []) {
 
 verifyNoInlineScripts('popup.html');
 verifyNoInlineScripts('options.html');
+if (target === 'chromium') {
+  verifyNoInlineScripts('offscreen.html');
+} else if (fs.existsSync(path.join(outDir, 'offscreen.html'))) {
+  fail('Firefox 产物目录不应包含 Chromium 专属的 offscreen.html');
+}
 
 console.log(
-  `[verify-dist] 全部校验通过 (${outDir}): manifest.json / CSP / WASM / PNG(16,32,48,128) / IIFE content.js / 零内联脚本`,
+  `[verify-dist] 全部校验通过 (${outDir}): manifest.json / CSP(object-src 'none') / WASM / PNG(16,32,48,128) / IIFE content.js / ${target === 'chromium' ? 'offscreen.html / ' : ''}零内联脚本`,
 );

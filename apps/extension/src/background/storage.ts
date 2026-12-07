@@ -7,6 +7,7 @@ import {
   type StoredConflict,
   type StoredEncryptedRecord,
 } from '@zerovault/client';
+import { isValidSha256Hex } from '../shared/clipboard-crypto.js';
 import {
   DEFAULT_EXTENSION_PREFERENCES,
   type ExtensionPreferences,
@@ -38,6 +39,14 @@ export interface SessionLockState {
   lockAt: number | null;
 }
 
+/** 仅保存在受限 chrome.storage.session 中的剪贴板待清理记录（绝不存明文，仅存 SHA-256 摘要） */
+export interface SessionClipboardState {
+  digestHex: string;
+  clearAt: number;
+  totalSeconds: number;
+  label: string;
+}
+
 const FORBIDDEN_PERSISTENT_KEYS = new Set([
   'vaultKey',
   'vaultKeyB64',
@@ -49,6 +58,9 @@ const FORBIDDEN_PERSISTENT_KEYS = new Set([
   'master_key',
   'recoveryKey',
   'recovery_key',
+  'clipboardText',
+  'clipboard_text',
+  'clipboardPlaintext',
 ]);
 
 function assertNoForbiddenSecretKeys(value: unknown, path = 'root'): void {
@@ -200,6 +212,11 @@ export class ChromeStorageProvider implements StorageProvider {
       excludedDomains: Array.isArray(raw.excludedDomains)
         ? raw.excludedDomains.filter((d): d is string => typeof d === 'string')
         : [],
+      confirmedInsecureServerOrigin:
+        typeof raw.confirmedInsecureServerOrigin === 'string' &&
+        raw.confirmedInsecureServerOrigin.length > 0
+          ? raw.confirmedInsecureServerOrigin
+          : null,
     };
   }
 
@@ -391,18 +408,44 @@ export class SessionVaultKeyStore {
     await this.area.remove(SESSION_STORAGE_KEY);
   }
 
-  async saveClipboardClearAt(clearAt: number): Promise<void> {
+  async saveClipboardState(state: SessionClipboardState): Promise<void> {
     await this.init();
     if (!this.area || !this.accessTrusted) return;
-    await this.area.set({ [SESSION_CLIPBOARD_KEY]: { clearAt } });
+    if (!isValidSha256Hex(state.digestHex)) {
+      throw new Error('无效的剪贴板 SHA-256 摘要');
+    }
+    await this.area.set({
+      [SESSION_CLIPBOARD_KEY]: {
+        digestHex: state.digestHex,
+        clearAt: state.clearAt,
+        totalSeconds: state.totalSeconds,
+        label: state.label,
+      },
+    });
   }
 
-  async loadClipboardClearAt(): Promise<number | null> {
+  async loadClipboardState(): Promise<SessionClipboardState | null> {
     await this.init();
     if (!this.area || !this.accessTrusted) return null;
     const data = await this.area.get(SESSION_CLIPBOARD_KEY);
-    const raw = data[SESSION_CLIPBOARD_KEY] as { clearAt?: unknown } | undefined;
-    return typeof raw?.clearAt === 'number' ? raw.clearAt : null;
+    const raw = data[SESSION_CLIPBOARD_KEY] as Partial<SessionClipboardState> | undefined;
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      !isValidSha256Hex(raw.digestHex) ||
+      typeof raw.clearAt !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      digestHex: raw.digestHex,
+      clearAt: raw.clearAt,
+      totalSeconds:
+        typeof raw.totalSeconds === 'number' && raw.totalSeconds > 0
+          ? raw.totalSeconds
+          : 30,
+      label: typeof raw.label === 'string' && raw.label ? raw.label : '敏感内容',
+    };
   }
 
   async clearClipboardState(): Promise<void> {

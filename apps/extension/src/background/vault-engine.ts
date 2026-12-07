@@ -35,6 +35,7 @@ import {
 } from '../shared/constants.js';
 import type {
   ActiveTabContext,
+  ClipboardStatusSnapshot,
   ContentPageContext,
   ExtensionStateSnapshot,
   FillCredentialPayload,
@@ -42,9 +43,16 @@ import type {
 } from '../types/messages.js';
 import { toPublicAccountSummary } from '../types/messages.js';
 import {
+  BackgroundClipboardManager,
+  type ClipboardClearOutcome,
+  type ClipboardDriver,
+} from './clipboard.js';
+import {
   classifyTargetUrl,
+  extractServerOrigin,
   findSafeMatchingLogins,
   isDomainExcluded,
+  isInsecureRemoteHttpUrl,
   normalizeExcludedDomain,
 } from './security.js';
 import { ChromeStorageProvider, SessionVaultKeyStore } from './storage.js';
@@ -68,11 +76,12 @@ export interface ExtensionVaultEngineOptions {
   storage?: ChromeStorageProvider;
   sessionStore?: SessionVaultKeyStore;
   alarms?: AlarmsAdapter;
+  clipboard?: BackgroundClipboardManager;
+  clipboardDriver?: ClipboardDriver;
   fetchFn?: FetchLike;
   allowInsecureHttp?: boolean;
   defaultServerUrl?: string;
   onStateChanged?: () => Promise<void> | void;
-  onClearClipboard?: () => Promise<boolean> | boolean;
 }
 
 /**
@@ -86,14 +95,15 @@ export class ExtensionVaultEngine {
   readonly crypto: CryptoProvider;
   readonly storage: ChromeStorageProvider;
   readonly sessionStore: SessionVaultKeyStore;
-  readonly api: ApiClient;
-  readonly syncEngine: SyncEngine;
+  readonly clipboard: BackgroundClipboardManager;
+  api!: ApiClient;
+  syncEngine!: SyncEngine;
 
   private readonly alarms: AlarmsAdapter;
   private readonly defaultServerUrl: string;
   private readonly fetchFn?: FetchLike;
+  private readonly allowInsecureHttpDefault: boolean;
   private readonly onStateChanged?: () => Promise<void> | void;
-  private readonly onClearClipboard?: () => Promise<boolean> | boolean;
 
   private initPromise: Promise<void> | null = null;
   private ready = false;
@@ -109,7 +119,6 @@ export class ExtensionVaultEngine {
   private vaultKeyBytes: Uint8Array | null = null;
   private unlockedAt = 0;
   private lastActivityAt = 0;
-  private pendingClipboardClear = false;
 
   private items: VaultItem[] = [];
   private sessionNotice: string | null = null;
@@ -119,15 +128,26 @@ export class ExtensionVaultEngine {
     this.storage = options.storage ?? new ChromeStorageProvider();
     this.sessionStore = options.sessionStore ?? new SessionVaultKeyStore();
     this.alarms = options.alarms ?? defaultAlarmsAdapter;
+    this.clipboard =
+      options.clipboard ??
+      new BackgroundClipboardManager({
+        sessionStore: this.sessionStore,
+        alarms: this.alarms,
+        driver: options.clipboardDriver,
+      });
     this.defaultServerUrl = options.defaultServerUrl ?? DEFAULT_SERVER_URL;
     this.fetchFn = options.fetchFn;
+    this.allowInsecureHttpDefault = Boolean(options.allowInsecureHttp);
     this.onStateChanged = options.onStateChanged;
-    this.onClearClipboard = options.onClearClipboard;
 
+    this.rebuildApiAndSync(this.defaultServerUrl, this.allowInsecureHttpDefault);
+  }
+
+  private rebuildApiAndSync(serverUrl: string, allowInsecureHttp: boolean): void {
     this.api = new ApiClient({
-      serverUrl: this.defaultServerUrl,
-      fetchFn: options.fetchFn,
-      allowInsecureHttp: options.allowInsecureHttp,
+      serverUrl,
+      fetchFn: this.fetchFn,
+      allowInsecureHttp,
       getAuthTokens: () =>
         this.account
           ? {
@@ -217,26 +237,43 @@ export class ExtensionVaultEngine {
 
   private async doInitialize(): Promise<void> {
     await Promise.all([this.sessionStore.init(), this.crypto.init?.()]);
-    const [storedUrl, storedAccount, prefs, extPrefs, sessionState, clipboardClearAt] =
+    const [storedUrl, storedAccount, prefs, extPrefs, sessionState] =
       await Promise.all([
         this.storage.getServerUrl(),
         this.storage.getAccount(),
         this.storage.getPreferences(),
         this.storage.getExtensionPreferences(),
         this.sessionStore.load(),
-        this.sessionStore.loadClipboardClearAt(),
       ]);
 
     this.preferences = prefs;
     this.extPreferences = extPrefs;
-    this.serverUrl = storedAccount?.serverUrl || storedUrl || this.defaultServerUrl;
-    this.api.setServerUrl(this.serverUrl);
-    this.account = storedAccount;
+    const candidateServerUrl = storedAccount?.serverUrl || storedUrl || this.defaultServerUrl;
+    const candidateOrigin = extractServerOrigin(candidateServerUrl);
+    const allowInsecureForCandidate =
+      this.allowInsecureHttpDefault ||
+      (Boolean(extPrefs.confirmedInsecureServerOrigin) &&
+        candidateOrigin === extPrefs.confirmedInsecureServerOrigin);
 
-    if (clipboardClearAt !== null && Date.now() >= clipboardClearAt) {
-      await this.executeClipboardClear();
+    try {
+      const validated = validateServerUrl(candidateServerUrl, {
+        allowInsecureHttp: allowInsecureForCandidate,
+      });
+      this.serverUrl = validated;
+      if (allowInsecureForCandidate !== this.api.isInsecureHttpAllowed()) {
+        this.rebuildApiAndSync(validated, allowInsecureForCandidate);
+      } else {
+        this.api.setServerUrl(validated);
+      }
+    } catch {
+      // 若历史存储了未获确认的非回环 HTTP 地址，冷启动安全回落到默认地址
+      this.serverUrl = this.defaultServerUrl;
+      this.api.setServerUrl(this.defaultServerUrl);
     }
 
+    this.account = storedAccount;
+
+    await this.clipboard.initialize();
     await this.syncEngine.refreshCountsFromStorage();
 
     if (!storedAccount) {
@@ -320,53 +357,48 @@ export class ExtensionVaultEngine {
     await this.persistSessionAndScheduleAlarms();
   }
 
-  private async executeClipboardClear(): Promise<void> {
-    await this.alarms.clear(ALARM_CLIPBOARD_CLEAR);
-    let cleared = false;
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText('');
-        cleared = true;
-      } catch {
-        // Service Worker 无焦点 DOM，继续尝试活跃标签页桥接
-      }
-    }
-    if (!cleared && this.onClearClipboard) {
-      try {
-        cleared = Boolean(await this.onClearClipboard());
-      } catch {
-        cleared = false;
-      }
-    }
-    if (cleared) {
-      this.pendingClipboardClear = false;
-      await this.sessionStore.clearClipboardState();
-    } else {
-      // 留待下次 Popup 打开有焦点时立即补清
-      this.pendingClipboardClear = true;
-    }
+  async scheduleClipboardClear(params: {
+    digestHex: string;
+    clearSeconds: number;
+    label?: string;
+  }): Promise<{ scheduled: boolean; clipboard: ClipboardStatusSnapshot | null }> {
+    await this.ensureReady();
+    const snapshot = await this.clipboard.scheduleByDigest(params);
+    return { scheduled: Boolean(snapshot), clipboard: snapshot };
   }
 
-  async scheduleClipboardClear(clearSeconds: number): Promise<boolean> {
+  async copyTextWithAutoClear(
+    text: string,
+    label: string,
+    clearSeconds?: number,
+  ): Promise<{ written: boolean; digestHex: string; clipboard: ClipboardStatusSnapshot | null }> {
     await this.ensureReady();
-    if (!Number.isFinite(clearSeconds) || clearSeconds <= 0) {
-      this.pendingClipboardClear = false;
-      await this.alarms.clear(ALARM_CLIPBOARD_CLEAR);
-      await this.sessionStore.clearClipboardState();
-      return false;
-    }
-    const clearAt = Date.now() + Math.trunc(clearSeconds) * 1000;
-    this.pendingClipboardClear = false;
-    await this.sessionStore.saveClipboardClearAt(clearAt);
-    await this.alarms.create(ALARM_CLIPBOARD_CLEAR, { when: clearAt });
-    return true;
+    const effectiveSecs =
+      clearSeconds !== undefined ? clearSeconds : this.preferences.clipboardClearSeconds;
+    const res = await this.clipboard.copyText(text, {
+      clearSeconds: effectiveSecs,
+      label,
+    });
+    return { written: res.written, digestHex: res.digestHex, clipboard: res.snapshot };
+  }
+
+  async clearClipboardNow(): Promise<ClipboardClearOutcome> {
+    await this.ensureReady();
+    return this.clipboard.clearIfMatchesNow();
+  }
+
+  async handleOffscreenClipboardCleared(params: {
+    digestHex: string;
+    cleared: boolean;
+    matched: boolean;
+  }): Promise<void> {
+    await this.ensureReady();
+    await this.clipboard.handleOffscreenCleared(params);
   }
 
   async ackClipboardCleared(): Promise<void> {
     await this.ensureReady();
-    this.pendingClipboardClear = false;
-    await this.alarms.clear(ALARM_CLIPBOARD_CLEAR);
-    await this.sessionStore.clearClipboardState();
+    await this.clipboard.acknowledgeCleared();
   }
 
   async handleAlarm(name: string): Promise<void> {
@@ -376,7 +408,7 @@ export class ExtensionVaultEngine {
       return;
     }
     if (name === ALARM_CLIPBOARD_CLEAR) {
-      await this.executeClipboardClear();
+      await this.clipboard.clearIfMatchesNow();
       return;
     }
     if (name === ALARM_PERIODIC_SYNC && this.status === 'unlocked') {
@@ -384,28 +416,67 @@ export class ExtensionVaultEngine {
     }
   }
 
-  async setServerUrl(url: string): Promise<string> {
+  async setServerUrl(
+    url: string,
+    options?: { allowInsecureHttp?: boolean },
+  ): Promise<string> {
     await this.ensureReady();
-    const clean = validateServerUrl(url, {
-      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
-    });
-    if (this.account && clean !== this.account.serverUrl) {
+    // FIN-01：已登录状态下严禁修改服务端地址，避免携带原账户 Bearer Token 发往新地址
+    if (this.account !== null) {
       throw new Error('请先退出当前账户后再修改服务端地址');
     }
+
+    const insecure = isInsecureRemoteHttpUrl(url);
+    const allowInsecure = Boolean(options?.allowInsecureHttp || this.allowInsecureHttpDefault);
+    if (insecure && !allowInsecure) {
+      throw new Error(
+        '检测到非 HTTPS 远程服务端地址，存在明文传输与中间人篡改风险，请改用 HTTPS 或显式确认风险后再保存',
+      );
+    }
+
+    const clean = validateServerUrl(url, {
+      allowInsecureHttp: allowInsecure,
+    });
+
+    const nextConfirmedOrigin = insecure ? extractServerOrigin(clean) : null;
+    if (this.extPreferences.confirmedInsecureServerOrigin !== nextConfirmedOrigin) {
+      this.extPreferences = {
+        ...this.extPreferences,
+        confirmedInsecureServerOrigin: nextConfirmedOrigin,
+      };
+      await this.storage.setExtensionPreferences(this.extPreferences);
+    }
+
+    if (allowInsecure !== this.api.isInsecureHttpAllowed()) {
+      this.rebuildApiAndSync(clean, allowInsecure);
+    } else {
+      this.api.setServerUrl(clean);
+    }
+
     this.serverUrl = clean;
-    this.api.setServerUrl(clean);
     await this.storage.setServerUrl(clean);
     return clean;
   }
 
-  async checkServerHealth(serverUrl: string): Promise<HealthResponse> {
+  async checkServerHealth(
+    serverUrl: string,
+    options?: { allowInsecureHttp?: boolean },
+  ): Promise<HealthResponse> {
+    await this.ensureReady();
+    const insecure = isInsecureRemoteHttpUrl(serverUrl);
+    const allowInsecure = Boolean(options?.allowInsecureHttp || this.allowInsecureHttpDefault);
+    if (insecure && !allowInsecure) {
+      throw new Error(
+        '检测到非 HTTPS 远程服务端地址，存在明文传输与中间人篡改风险，请改用 HTTPS 或显式确认风险后再测试',
+      );
+    }
     const clean = validateServerUrl(serverUrl, {
-      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+      allowInsecureHttp: allowInsecure,
     });
     const probe = new ApiClient({
       serverUrl: clean,
       fetchFn: this.fetchFn,
-      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+      allowInsecureHttp: allowInsecure,
     });
     return probe.health();
   }
@@ -415,9 +486,12 @@ export class ExtensionVaultEngine {
     email: string;
     masterPassword: string;
     registrationCode?: string;
+    allowInsecureHttp?: boolean;
   }): Promise<{ recoveryKeyFormatted: string }> {
     await this.ensureReady();
-    await this.setServerUrl(params.serverUrl);
+    await this.setServerUrl(params.serverUrl, {
+      allowInsecureHttp: params.allowInsecureHttp,
+    });
     const email = canonicalizeEmail(params.email);
 
     const prepared = await this.crypto.prepareRegister({
@@ -467,9 +541,12 @@ export class ExtensionVaultEngine {
     serverUrl: string;
     email: string;
     masterPassword: string;
+    allowInsecureHttp?: boolean;
   }): Promise<void> {
     await this.ensureReady();
-    await this.setServerUrl(params.serverUrl);
+    await this.setServerUrl(params.serverUrl, {
+      allowInsecureHttp: params.allowInsecureHttp,
+    });
     const email = canonicalizeEmail(params.email);
 
     const pre = await this.api.prelogin({ email });
@@ -574,10 +651,8 @@ export class ExtensionVaultEngine {
     this.lastActivityAt = 0;
     this.items = [];
     await this.sessionStore.clear();
-    const clipClearAt = await this.sessionStore.loadClipboardClearAt();
-    if (clipClearAt !== null || this.pendingClipboardClear) {
-      await this.executeClipboardClear();
-    }
+    // FIN-02: 锁定时立即按 SHA-256 摘要校验清空匹配剪贴板（不误清用户后续复制的其他内容）
+    await this.clipboard.clearIfMatchesNow();
     this.status = this.account ? 'locked' : 'unauthenticated';
     await this.notifyChanged();
   }
@@ -601,8 +676,16 @@ export class ExtensionVaultEngine {
     this.status = 'unauthenticated';
     this.sessionNotice = notice;
     await this.sessionStore.clear();
-    await this.executeClipboardClear();
+    // FIN-02: 退出登录时立即按 SHA-256 摘要校验清空匹配剪贴板并关闭 Offscreen
+    await this.clipboard.clearIfMatchesNow();
     await this.storage.clearVaultData();
+    if (this.extPreferences.confirmedInsecureServerOrigin) {
+      this.extPreferences = {
+        ...this.extPreferences,
+        confirmedInsecureServerOrigin: null,
+      };
+      await this.storage.setExtensionPreferences(this.extPreferences);
+    }
     await this.syncEngine.refreshCountsFromStorage();
     await this.notifyChanged();
   }
@@ -1019,6 +1102,9 @@ export class ExtensionVaultEngine {
         ? await this.findMatchingLoginsForUrl(rawUrl)
         : [];
 
+    const clipboardSnapshot = this.clipboard.getStatusSnapshot();
+    const pendingClipboardClear = this.clipboard.hasPendingRetry();
+
     return {
       status: this.status,
       serverUrl: this.serverUrl,
@@ -1033,7 +1119,8 @@ export class ExtensionVaultEngine {
       matchingItems,
       items: activeItems,
       sessionNotice: this.sessionNotice,
-      ...(this.pendingClipboardClear ? { pendingClipboardClear: true } : {}),
+      ...(pendingClipboardClear ? { pendingClipboardClear: true } : {}),
+      ...(clipboardSnapshot ? { clipboard: clipboardSnapshot } : { clipboard: null }),
     };
   }
 

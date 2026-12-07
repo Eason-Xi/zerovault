@@ -3,6 +3,7 @@ import {
   assertTrustedSender,
   classifyTargetUrl,
   findSafeMatchingLogins,
+  isInsecureRemoteHttpUrl,
   resolveTrustedPageUrl,
 } from '../src/background/security.js';
 import { createRealWasmCrypto, makeLoginItem } from './helpers.js';
@@ -10,7 +11,7 @@ import { createRealWasmCrypto, makeLoginItem } from './helpers.js';
 const RUNTIME_ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 describe('安全源校验与 URI 匹配守门', () => {
-  test('严格校验 sender.id === runtimeId 并区分扩展页与内容脚本', () => {
+  test('严格校验 sender.id === runtimeId 并基于精确 baseUrl 区分扩展页与内容脚本（FIN-06）', () => {
     const foreign = assertTrustedSender(
       { id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', url: `chrome-extension://${RUNTIME_ID}/popup.html` },
       RUNTIME_ID,
@@ -20,7 +21,11 @@ describe('安全源校验与 URI 匹配守门', () => {
     expect(foreign.reason).toBe('FORBIDDEN_SENDER_ID');
 
     const contentCallingExtApi = assertTrustedSender(
-      { id: RUNTIME_ID, url: 'https://github.com/login', tab: { id: 1, index: 0, windowId: 1, active: true, url: 'https://github.com/login' } },
+      {
+        id: RUNTIME_ID,
+        url: 'https://github.com/login',
+        tab: { id: 1, index: 0, windowId: 1, active: true, url: 'https://github.com/login' },
+      },
       RUNTIME_ID,
       true,
     );
@@ -32,13 +37,57 @@ describe('安全源校验与 URI 匹配守门', () => {
       {
         id: RUNTIME_ID,
         url: `chrome-extension://${RUNTIME_ID}/options.html`,
-        tab: { id: 2, index: 1, windowId: 1, active: true, url: `chrome-extension://${RUNTIME_ID}/options.html` },
+        tab: {
+          id: 2,
+          index: 1,
+          windowId: 1,
+          active: true,
+          url: `chrome-extension://${RUNTIME_ID}/options.html`,
+        },
       },
       RUNTIME_ID,
       true,
     );
     expect(optionsTab.ok).toBe(true);
     expect(optionsTab.isExtensionPage).toBe(true);
+
+    // FIN-06: Firefox / Chromium 统一基于精确 baseUrl 前缀比对，拒绝泛化 moz-extension://
+    const firefoxBaseUrl = 'moz-extension://11111111-2222-3333-4444-555555555555/';
+    const firefoxSelf = assertTrustedSender(
+      { id: RUNTIME_ID, url: `${firefoxBaseUrl}popup.html` },
+      RUNTIME_ID,
+      true,
+      firefoxBaseUrl,
+    );
+    expect(firefoxSelf.ok).toBe(true);
+    expect(firefoxSelf.isExtensionPage).toBe(true);
+
+    const firefoxOtherExt = assertTrustedSender(
+      { id: RUNTIME_ID, url: 'moz-extension://99999999-8888-7777-6666-555555555555/popup.html' },
+      RUNTIME_ID,
+      true,
+      firefoxBaseUrl,
+    );
+    expect(firefoxOtherExt.ok).toBe(false);
+    expect(firefoxOtherExt.reason).toBe('FORBIDDEN_CONTEXT');
+
+    // 未传入 baseUrl 时不再泛化放行任意 moz-extension://
+    const firefoxGenericRejected = assertTrustedSender(
+      { id: RUNTIME_ID, url: 'moz-extension://random-uuid/popup.html' },
+      RUNTIME_ID,
+      true,
+    );
+    expect(firefoxGenericRejected.ok).toBe(false);
+    expect(firefoxGenericRejected.reason).toBe('FORBIDDEN_CONTEXT');
+  });
+
+  test('FIN-01: isInsecureRemoteHttpUrl 精确区分远程明文 HTTP 与安全 HTTPS / 本地回环地址', () => {
+    expect(isInsecureRemoteHttpUrl('http://192.168.1.20:8080')).toBe(true);
+    expect(isInsecureRemoteHttpUrl('http://vault.example.com')).toBe(true);
+    expect(isInsecureRemoteHttpUrl('https://zerovault.aiwfg.cc')).toBe(false);
+    expect(isInsecureRemoteHttpUrl('http://localhost:8080')).toBe(false);
+    expect(isInsecureRemoteHttpUrl('http://127.0.0.1:8080')).toBe(false);
+    expect(isInsecureRemoteHttpUrl('http://[::1]:8080')).toBe(false);
   });
 
   test('仅信任 sender.tab.url 并拦截跨源 iframe', () => {

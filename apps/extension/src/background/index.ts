@@ -17,20 +17,6 @@ const cryptoProvider = new WasmCryptoProvider({
 
 const engine = new ExtensionVaultEngine({
   crypto: cryptoProvider,
-  onClearClipboard: async () => {
-    try {
-      const [active] = await chrome.tabs.query({
-        active: true,
-        lastFocusedWindow: true,
-      });
-      if (active?.id) {
-        return await sendCommandToTab(active.id, { type: 'BG_CMD_CLEAR_CLIPBOARD' });
-      }
-    } catch {
-      // 忽略无可用标签页错误
-    }
-    return false;
-  },
   onStateChanged: async () => {
     await updateBadgeForTab(engine);
     try {
@@ -50,6 +36,7 @@ const engine = new ExtensionVaultEngine({
 const handleMessage = createMessageRouter({
   engine,
   getRuntimeId: () => chrome.runtime.id,
+  getExtensionBaseUrl: () => chrome.runtime.getURL(''),
   getActiveTab: async () => {
     const [tab] = await chrome.tabs.query({
       active: true,
@@ -126,6 +113,14 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // 忽略发往 Offscreen Document 的内部单向控制消息，交由 offscreen.js 处理
+  if (
+    message &&
+    typeof message === 'object' &&
+    (message as { target?: unknown }).target === 'zv-offscreen'
+  ) {
+    return;
+  }
   void handleMessage(message, sender).then(sendResponse);
   return true;
 });

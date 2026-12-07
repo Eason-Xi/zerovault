@@ -8,7 +8,9 @@
     "activeTab",
     "alarms",
     "contextMenus",
+    "clipboardRead",
     "clipboardWrite",
+    "offscreen",
     "tabs"
   ],
   "host_permissions": [
