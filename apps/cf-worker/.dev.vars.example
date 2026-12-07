@@ -1,0 +1,19 @@
+# ZeroVault Cloudflare Worker 本地开发密钥模板
+# 复制本文件为 `.dev.vars` 后填入强随机密钥（`.dev.vars` 已被 .gitignore 忽略，严禁提交！）
+#
+# 快速生成 32 字节（64 字符 hex）强随机密钥：
+#   openssl rand -hex 32
+
+# 【必填】HS256 Access JWT 签名密钥（长度至少 32 字节，无默认值）
+ZV_JWT_SECRET=
+
+# 【必填】预登录确定性伪 Salt HMAC 密钥（长度至少 32 字节，无默认值；部署后严禁随意更改）
+ZV_PRELOGIN_PEPPER=
+
+# 【可选】受邀注册码（未设置或留空则仅受 ZV_ALLOW_REGISTRATION 控制；设置后建议至少 32 字节）
+# ZV_REGISTRATION_CODE=replace-with-at-least-32-bytes-invite-code
+
+# 【可选】覆盖 wrangler.jsonc 中的 vars
+# ZV_ALLOW_REGISTRATION=true
+# ZV_CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+# ZV_RATE_LIMIT_PER_MIN=30
