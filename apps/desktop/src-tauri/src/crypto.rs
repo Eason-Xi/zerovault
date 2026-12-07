@@ -36,7 +36,14 @@ use crate::AppState;
 /// Rust 侧可选驻留的已解封 VaultKey 守卫（锁屏、登出或退出时立即清零）
 #[derive(Default)]
 pub struct SessionKeyGuard {
-    inner: Mutex<Option<VaultKey>>,
+    inner: Mutex<SessionSecrets>,
+}
+
+#[derive(Default)]
+struct SessionSecrets {
+    key: Option<VaultKey>,
+    handle: Option<(String, Uuid)>,
+    epoch: u64,
 }
 
 impl SessionKeyGuard {
@@ -44,21 +51,69 @@ impl SessionKeyGuard {
         Self::default()
     }
 
-    pub fn set(&self, key: VaultKey) {
+    pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(key);
+            guard.key = None;
+            guard.handle = None;
+            guard.epoch += 1;
         }
     }
 
-    pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            // take() 移出后立即 drop，触发 VaultKey 的 ZeroizeOnDrop 原地清零
-            let _ = guard.take();
+    #[cfg(target_os = "macos")]
+    pub fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap().epoch
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn while_current<T>(
+        &self,
+        epoch: u64,
+        action: impl FnOnce() -> DesktopResult<T>,
+    ) -> DesktopResult<T> {
+        let guard = self.inner.lock().unwrap();
+        if guard.epoch != epoch {
+            return Err(DesktopError::new(
+                "LOCAL_UNLOCK_STALE",
+                "会话已变化，请重新操作",
+            ));
+        }
+        action()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn accept_local_key(&self, epoch: u64, user: Uuid, key: VaultKey) -> DesktopResult<String> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.epoch != epoch {
+            return Err(DesktopError::new(
+                "LOCAL_UNLOCK_STALE",
+                "会话已变化，请重新解锁",
+            ));
+        }
+        let handle = format!("native:{}", Uuid::new_v4());
+        guard.handle = Some((handle.clone(), user));
+        guard.key = Some(key);
+        guard.epoch += 1;
+        Ok(handle)
+    }
+
+    fn resolve(&self, value: &str, user: Uuid) -> DesktopResult<VaultKey> {
+        if !value.starts_with("native:") {
+            return Ok(VaultKey::from_base64url(value)?);
+        }
+        let guard = self.inner.lock().unwrap();
+        match (&guard.handle, &guard.key) {
+            (Some((handle, owner)), Some(key)) if handle == value && *owner == user => {
+                Ok(key.clone())
+            }
+            _ => Err(DesktopError::new(
+                "LOCAL_UNLOCK_STALE",
+                "原生解锁会话已失效",
+            )),
         }
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.inner.lock().map(|g| g.is_some()).unwrap_or(false)
+        self.inner.lock().map(|g| g.key.is_some()).unwrap_or(false)
     }
 }
 
@@ -415,10 +470,11 @@ pub fn unwrap_vault_key_core(req: &UnwrapVaultKeyRequest) -> DesktopResult<Vault
     Ok(vk)
 }
 
-pub fn prepare_rotate_password_impl(
+fn prepare_rotate_password_impl(
+    guard: &SessionKeyGuard,
     req: PrepareRotatePasswordRequest,
 ) -> DesktopResult<PasswordRotationPayload> {
-    let vault_key = VaultKey::from_base64url(&req.vault_key_b64)?;
+    let vault_key = guard.resolve(&req.vault_key_b64, req.user_id)?;
     let new_kdf = req.new_kdf.clone().unwrap_or_default();
     let payload = rotate_master_password(
         req.user_id,
@@ -473,10 +529,11 @@ pub fn prepare_recovery_complete_impl(
     })
 }
 
-pub fn prepare_rotate_recovery_impl(
+fn prepare_rotate_recovery_impl(
+    guard: &SessionKeyGuard,
     req: PrepareRotateRecoveryRequest,
 ) -> DesktopResult<PrepareRotateRecoveryResponse> {
-    let vault_key = VaultKey::from_base64url(&req.vault_key_b64)?;
+    let vault_key = guard.resolve(&req.vault_key_b64, req.user_id)?;
     let mut out = rotate_recovery_key(req.user_id, &vault_key, req.auth_verifier.clone())?;
     let resp = PrepareRotateRecoveryResponse {
         payload: out.payload.clone(),
@@ -486,8 +543,11 @@ pub fn prepare_rotate_recovery_impl(
     Ok(resp)
 }
 
-pub fn encrypt_record_impl(req: EncryptRecordRequest) -> DesktopResult<CipherEnvelope> {
-    let vault_key = VaultKey::from_base64url(&req.vault_key_b64)?;
+fn encrypt_record_impl(
+    guard: &SessionKeyGuard,
+    req: EncryptRecordRequest,
+) -> DesktopResult<CipherEnvelope> {
+    let vault_key = guard.resolve(&req.vault_key_b64, req.user_id)?;
     let envelope = encrypt_vault_record(
         &vault_key,
         req.user_id,
@@ -498,8 +558,11 @@ pub fn encrypt_record_impl(req: EncryptRecordRequest) -> DesktopResult<CipherEnv
     Ok(envelope)
 }
 
-pub fn decrypt_record_impl(req: DecryptRecordRequest) -> DesktopResult<serde_json::Value> {
-    let vault_key = VaultKey::from_base64url(&req.vault_key_b64)?;
+fn decrypt_record_impl(
+    guard: &SessionKeyGuard,
+    req: DecryptRecordRequest,
+) -> DesktopResult<serde_json::Value> {
+    let vault_key = guard.resolve(&req.vault_key_b64, req.user_id)?;
     let value: serde_json::Value = decrypt_vault_record(
         &vault_key,
         req.user_id,
@@ -538,21 +601,20 @@ pub async fn crypto_derive_login_keys(
 #[tauri::command]
 pub fn crypto_unwrap_vault_key(
     req: UnwrapVaultKeyRequest,
-    state: State<'_, AppState>,
 ) -> DesktopResult<UnwrapVaultKeyResponse> {
     let vk = unwrap_vault_key_core(&req)?;
     let b64 = vk.to_base64url();
-    if !req.is_recovery {
-        state.session_key.set(vk);
-    }
     Ok(UnwrapVaultKeyResponse { vault_key_b64: b64 })
 }
 
 #[tauri::command]
 pub async fn crypto_prepare_rotate_password(
     req: PrepareRotatePasswordRequest,
+    app: tauri::AppHandle,
 ) -> DesktopResult<PasswordRotationPayload> {
-    run_blocking(move || prepare_rotate_password_impl(req)).await
+    use tauri::Manager;
+    run_blocking(move || prepare_rotate_password_impl(&app.state::<AppState>().session_key, req))
+        .await
 }
 
 #[tauri::command]
@@ -572,18 +634,25 @@ pub async fn crypto_prepare_recovery_complete(
 #[tauri::command]
 pub fn crypto_prepare_rotate_recovery(
     req: PrepareRotateRecoveryRequest,
+    state: State<'_, AppState>,
 ) -> DesktopResult<PrepareRotateRecoveryResponse> {
-    prepare_rotate_recovery_impl(req)
+    prepare_rotate_recovery_impl(&state.session_key, req)
 }
 
 #[tauri::command]
-pub fn crypto_encrypt_record(req: EncryptRecordRequest) -> DesktopResult<CipherEnvelope> {
-    encrypt_record_impl(req)
+pub fn crypto_encrypt_record(
+    req: EncryptRecordRequest,
+    state: State<'_, AppState>,
+) -> DesktopResult<CipherEnvelope> {
+    encrypt_record_impl(&state.session_key, req)
 }
 
 #[tauri::command]
-pub fn crypto_decrypt_record(req: DecryptRecordRequest) -> DesktopResult<serde_json::Value> {
-    decrypt_record_impl(req)
+pub fn crypto_decrypt_record(
+    req: DecryptRecordRequest,
+    state: State<'_, AppState>,
+) -> DesktopResult<serde_json::Value> {
+    decrypt_record_impl(&state.session_key, req)
 }
 
 #[tauri::command]
@@ -857,54 +926,69 @@ mod tests {
         // 4. VaultRecord 解密黄金向量 + AAD 篡改拒绝 + 往返一致性
         let record_vk_b64 =
             URL_SAFE_NO_PAD.encode(hex::decode(&vectors.vault_record.vault_key_hex).unwrap());
-        let decrypted = decrypt_record_impl(DecryptRecordRequest {
-            vault_key_b64: record_vk_b64.clone(),
-            user_id: vectors.vault_record.user_id,
-            record_id: vectors.vault_record.record_id,
-            record_scope: vectors.vault_record.scope,
-            envelope: vectors.vault_record.expected_envelope.clone(),
-        })
+        let decrypted = decrypt_record_impl(
+            &SessionKeyGuard::new(),
+            DecryptRecordRequest {
+                vault_key_b64: record_vk_b64.clone(),
+                user_id: vectors.vault_record.user_id,
+                record_id: vectors.vault_record.record_id,
+                record_scope: vectors.vault_record.scope,
+                envelope: vectors.vault_record.expected_envelope.clone(),
+            },
+        )
         .expect("解密黄金 VaultRecord 失败");
         let expected_json: serde_json::Value =
             serde_json::from_str(&vectors.vault_record.plaintext).unwrap();
         assert_eq!(decrypted, expected_json);
 
         // 篡改 record_scope / record_id / user_id（AAD 不匹配）必失败
-        assert!(decrypt_record_impl(DecryptRecordRequest {
-            vault_key_b64: record_vk_b64.clone(),
-            user_id: vectors.vault_record.user_id,
-            record_id: vectors.vault_record.record_id,
-            record_scope: RecordScope::Folder,
-            envelope: vectors.vault_record.expected_envelope.clone(),
-        })
+        assert!(decrypt_record_impl(
+            &SessionKeyGuard::new(),
+            DecryptRecordRequest {
+                vault_key_b64: record_vk_b64.clone(),
+                user_id: vectors.vault_record.user_id,
+                record_id: vectors.vault_record.record_id,
+                record_scope: RecordScope::Folder,
+                envelope: vectors.vault_record.expected_envelope.clone(),
+            }
+        )
         .is_err());
-        assert!(decrypt_record_impl(DecryptRecordRequest {
-            vault_key_b64: record_vk_b64.clone(),
-            user_id: vectors.vault_record.user_id,
-            record_id: Uuid::new_v4(),
-            record_scope: vectors.vault_record.scope,
-            envelope: vectors.vault_record.expected_envelope.clone(),
-        })
+        assert!(decrypt_record_impl(
+            &SessionKeyGuard::new(),
+            DecryptRecordRequest {
+                vault_key_b64: record_vk_b64.clone(),
+                user_id: vectors.vault_record.user_id,
+                record_id: Uuid::new_v4(),
+                record_scope: vectors.vault_record.scope,
+                envelope: vectors.vault_record.expected_envelope.clone(),
+            }
+        )
         .is_err());
 
         // 加密-解密往返
-        let re_encrypted = encrypt_record_impl(EncryptRecordRequest {
-            vault_key_b64: record_vk_b64.clone(),
-            user_id: vectors.vault_record.user_id,
-            record_id: vectors.vault_record.record_id,
-            record_scope: RecordScope::Item,
-            data: expected_json.clone(),
-        })
+        let re_encrypted = encrypt_record_impl(
+            &SessionKeyGuard::new(),
+            EncryptRecordRequest {
+                vault_key_b64: record_vk_b64.clone(),
+                user_id: vectors.vault_record.user_id,
+                record_id: vectors.vault_record.record_id,
+                record_scope: RecordScope::Item,
+                data: expected_json.clone(),
+            },
+        )
         .unwrap();
         assert!(!re_encrypted.nonce.contains('='));
         assert!(!re_encrypted.ct.contains('='));
-        let re_decrypted = decrypt_record_impl(DecryptRecordRequest {
-            vault_key_b64: record_vk_b64,
-            user_id: vectors.vault_record.user_id,
-            record_id: vectors.vault_record.record_id,
-            record_scope: RecordScope::Item,
-            envelope: re_encrypted,
-        })
+        let re_decrypted = decrypt_record_impl(
+            &SessionKeyGuard::new(),
+            DecryptRecordRequest {
+                vault_key_b64: record_vk_b64,
+                user_id: vectors.vault_record.user_id,
+                record_id: vectors.vault_record.record_id,
+                record_scope: RecordScope::Item,
+                envelope: re_encrypted,
+            },
+        )
         .unwrap();
         assert_eq!(re_decrypted, expected_json);
 
@@ -959,13 +1043,16 @@ mod tests {
         assert_eq!(unwrapped.to_base64url(), reg.vault_key_b64);
 
         // 改密并验证新密码可解封原 VaultKey
-        let rotated = prepare_rotate_password_impl(PrepareRotatePasswordRequest {
-            user_id: reg.bundle.user_id,
-            vault_key_b64: reg.vault_key_b64.clone(),
-            old_auth_verifier: login.auth_verifier.clone(),
-            new_master_password: "New-Strong-Password-2026!".to_string(),
-            new_kdf: None,
-        })
+        let rotated = prepare_rotate_password_impl(
+            &SessionKeyGuard::new(),
+            PrepareRotatePasswordRequest {
+                user_id: reg.bundle.user_id,
+                vault_key_b64: reg.vault_key_b64.clone(),
+                old_auth_verifier: login.auth_verifier.clone(),
+                new_master_password: "New-Strong-Password-2026!".to_string(),
+                new_kdf: None,
+            },
+        )
         .unwrap();
         let login2 = derive_login_keys_impl(DeriveLoginKeysRequest {
             master_password: "New-Strong-Password-2026!".to_string(),
@@ -997,10 +1084,36 @@ mod tests {
         // SessionKeyGuard 清理验证
         let guard = SessionKeyGuard::new();
         assert!(!guard.is_unlocked());
-        guard.set(unwrapped2);
-        assert!(guard.is_unlocked());
-        guard.clear();
-        assert!(!guard.is_unlocked());
+        #[cfg(target_os = "macos")]
+        {
+            let epoch = guard.epoch();
+            let user = reg.bundle.user_id;
+            let handle = guard
+                .accept_local_key(epoch, user, unwrapped2.clone())
+                .unwrap();
+            assert!(guard.is_unlocked());
+            assert_eq!(
+                guard.resolve(&handle, user).unwrap().as_bytes(),
+                unwrapped2.as_bytes()
+            );
+            assert!(guard.resolve(&handle, Uuid::new_v4()).is_err());
+            let recovery = prepare_rotate_recovery_impl(
+                &guard,
+                PrepareRotateRecoveryRequest {
+                    user_id: user,
+                    vault_key_b64: handle.clone(),
+                    auth_verifier: login2.auth_verifier.clone(),
+                },
+            )
+            .unwrap();
+            assert!(recovery.recovery_key_formatted.starts_with("ZV1-"));
+            guard.clear();
+            assert!(!guard.is_unlocked());
+            assert!(guard.resolve(&handle, user).is_err());
+            assert!(guard
+                .accept_local_key(epoch, user, unwrapped2.clone())
+                .is_err());
+        }
 
         // 密码/助记词生成、URI 匹配、安全审计、Bitwarden & CSV & zvbak 导入导出
         let pw = crypto_generate_password(None).unwrap();

@@ -1,7 +1,7 @@
 import { formatErrorMessage, type VaultSession } from '@zerovault/client';
 import { Eye, EyeOff, Fingerprint, Lock, LogOut, Unlock } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
-import type { PlatformAdapter } from '../platform.js';
+import { type FormEvent, useEffect, useState } from 'react';
+import type { LocalUnlockAdapter, LocalUnlockMethod, PlatformAdapter } from '../platform.js';
 
 export function LockScreen({
   session,
@@ -21,6 +21,18 @@ export function LockScreen({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const [localStatus, setLocalStatus] = useState<Awaited<ReturnType<LocalUnlockAdapter['status']>>>();
+  const [pin, setPin] = useState('');
+  const local = platform.localUnlock;
+
+  useEffect(() => {
+    let active = true;
+    void local?.status().then((status) => {
+      if (active) setLocalStatus(status);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [local]);
+
   const handleUnlock = async (e: FormEvent) => {
     e.preventDefault();
     if (!masterPassword) return;
@@ -38,20 +50,18 @@ export function LockScreen({
     }
   };
 
-  const handleBiometric = async () => {
-    if (!platform.biometricUnlock?.available) return;
+  const handleLocalUnlock = async (method: LocalUnlockMethod) => {
+    if (!local || submitting) return;
     setSubmitting(true);
     setErrorMsg(null);
-    await new Promise((r) => setTimeout(r, 16));
     try {
-      const secret = await platform.biometricUnlock.unlock();
-      if (secret) {
-        await session.unlock(secret);
-        onUnlocked();
-      }
+      await local.unlock(method, method === 'pin' ? pin : undefined);
+      onUnlocked();
     } catch (err) {
       setErrorMsg(formatErrorMessage(err));
+      void local.status().then(setLocalStatus).catch(() => {});
     } finally {
+      setPin('');
       setSubmitting(false);
     }
   };
@@ -136,18 +146,38 @@ export function LockScreen({
             {submitting ? '正在本地解封密钥…' : '解锁密码库'}
           </button>
 
-          {platform.biometricUnlock?.available ? (
+          {localStatus?.touchConfigured && localStatus.touchState === 'ready' ? (
             <button
               type="button"
               className="zv-btn"
               disabled={submitting}
-              onClick={() => void handleBiometric()}
+              onClick={() => void handleLocalUnlock('touch_id')}
             >
               <Fingerprint size={16} />
-              {platform.biometricUnlock.label ?? '使用系统生物识别解锁'}
+              使用 Touch ID 解锁
             </button>
           ) : null}
         </form>
+        {localStatus?.touchConfigured && localStatus.touchState !== 'ready' ? (
+          <p role="status">{localStatus.touchState === 'reenroll'
+            ? '指纹录入已变化，请使用主密码解锁后重新开启 Touch ID。'
+            : 'Touch ID 暂不可用，请使用主密码。'}</p>
+        ) : null}
+        {localStatus?.pinConfigured ? (
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            void handleLocalUnlock('pin');
+          }} style={{ display: 'grid', gap: 8, marginTop: 12 }}>
+            <label>
+              本机 PIN
+              <input type="password" inputMode="numeric" autoComplete="off" className="zv-input"
+                required pattern="[0-9]{6,12}" maxLength={12}
+                value={pin} disabled={submitting} onChange={(event) => setPin(event.target.value)} />
+            </label>
+            <button type="submit" className="zv-btn" disabled={submitting}>使用 PIN 解锁</button>
+          </form>
+        ) : null}
+
 
         <div
           style={{

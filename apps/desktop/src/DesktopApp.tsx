@@ -1,14 +1,13 @@
 import { listen } from '@tauri-apps/api/event';
 import { formatErrorMessage, VaultSession } from '@zerovault/client';
 import { VaultApp } from '@zerovault/ui';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { TauriCryptoProvider } from './crypto/tauri-crypto-provider.js';
 import {
   clearRustSessionSecrets,
-  deleteKeychainSecret,
   getDesktopDeviceInfo,
-  getKeychainStatus,
-  hasKeychainSecret,
+  extractDesktopError,
+  invokeDesktop,
   isTauriRuntime,
 } from './desktop/native-bridge.js';
 import { createTauriPlatformAdapter } from './platform/tauri-platform-adapter.js';
@@ -25,21 +24,14 @@ export function DesktopApp() {
   const [ready, setReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   const [deviceName, setDeviceName] = useState('ZeroVault 桌面端');
-  const [keychainInfo, setKeychainInfo] = useState<{
-    available: boolean;
-    backend: string;
-    hasStoredSecret: boolean;
-  }>({
-    available: false,
-    backend: '',
-    hasStoredSecret: false,
-  });
+  const [mac, setMac] = useState(false);
 
   const sessionRef = useRef<VaultSession | null>(null);
   if (!sessionRef.current) {
     sessionRef.current = new VaultSession({
       crypto,
       storage,
+      clearNativeSession: clearRustSessionSecrets,
       defaultServerUrl: DEFAULT_SERVER_URL,
       clipboardWriter: {
         writeText: async (text) => {
@@ -49,7 +41,6 @@ export function DesktopApp() {
     });
   }
   const session = sessionRef.current;
-  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
 
   const platformRef = useRef<ReturnType<typeof createTauriPlatformAdapter> | null>(null);
   const platform = useMemo(() => {
@@ -57,21 +48,27 @@ export function DesktopApp() {
       deviceName,
       getClipboardClearSeconds: () =>
         session.getSnapshot().preferences.clipboardClearSeconds,
-      keychainAvailable: keychainInfo.available && keychainInfo.hasStoredSecret,
-      keychainBackendLabel: keychainInfo.backend,
-      getKeychainUnlockAccount: () =>
-        snapshot.account ? `unlock:${snapshot.account.userId}` : null,
     });
+    if (mac) {
+      const call = async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        try {
+          return await invokeDesktop<T>(command, args);
+        } catch (error) {
+          throw new Error(extractDesktopError(error).message);
+        }
+      };
+      adapter.localUnlock = {
+        status: () => call('local_unlock_status'),
+        enable: (method, masterPassword, pin, confirmation) =>
+          call('local_unlock_enable', { method, masterPassword, pin, confirmation }),
+        disable: (method, masterPassword) => call('local_unlock_disable', { method, masterPassword }),
+        unlock: (method, pin) =>
+          session.unlockWithNative(() => call('local_unlock_open', { method, pin })),
+      };
+    }
     platformRef.current = adapter;
     return adapter;
-  }, [
-    deviceName,
-    keychainInfo.available,
-    keychainInfo.backend,
-    keychainInfo.hasStoredSecret,
-    session,
-    snapshot.account,
-  ]);
+  }, [deviceName, mac, session]);
 
   // 初始化会话与原生设备探测（永不阻塞启动）
   useEffect(() => {
@@ -81,27 +78,13 @@ export function DesktopApp() {
     void Promise.all([
       session.initialize(),
       getDesktopDeviceInfo().catch(() => null),
-      getKeychainStatus().catch(() => null),
     ])
-      .then(async ([, devInfo, kcStatus]) => {
+      .then(([, devInfo]) => {
         if (!active) return;
         if (devInfo?.deviceName) {
           setDeviceName(devInfo.deviceName);
         }
-        const acc = session.getSnapshot().account;
-        let hasStoredSecret = false;
-        if (kcStatus?.available && acc) {
-          hasStoredSecret = await hasKeychainSecret(`unlock:${acc.userId}`).catch(
-            () => false,
-          );
-        }
-        if (active && kcStatus) {
-          setKeychainInfo({
-            available: kcStatus.available,
-            backend: kcStatus.backend,
-            hasStoredSecret,
-          });
-        }
+        setMac(devInfo?.os.toLowerCase() === 'macos');
         if (active) setReady(true);
       })
       .catch((err) => {
@@ -122,7 +105,6 @@ export function DesktopApp() {
 
     void listen('zv://lock', () => {
       void session.lock();
-      void clearRustSessionSecrets().catch(() => {});
     }).then((fn) => {
       if (disposed) fn();
       else unlistenLock = fn;
@@ -143,27 +125,6 @@ export function DesktopApp() {
       unlistenSync?.();
     };
   }, [isTauri, session]);
-
-  // 当会话锁定或登出时，同步通知 Rust 原生侧清零内存态并清理残留钥匙串条目
-  const prevStatusRef = useRef(snapshot.status);
-  const prevUserIdRef = useRef(snapshot.account?.userId ?? null);
-  useEffect(() => {
-    if (!isTauri) return;
-    const prevStatus = prevStatusRef.current;
-    const prevUserId = prevUserIdRef.current;
-    prevStatusRef.current = snapshot.status;
-    prevUserIdRef.current = snapshot.account?.userId ?? null;
-
-    if (
-      prevStatus === 'unlocked' &&
-      (snapshot.status === 'locked' || snapshot.status === 'unauthenticated')
-    ) {
-      void clearRustSessionSecrets().catch(() => {});
-    }
-    if (snapshot.status === 'unauthenticated' && prevUserId) {
-      void deleteKeychainSecret(`unlock:${prevUserId}`).catch(() => {});
-    }
-  }, [isTauri, snapshot.status, snapshot.account]);
 
   if (!isTauri) {
     return (

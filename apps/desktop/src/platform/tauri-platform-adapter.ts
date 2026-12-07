@@ -2,7 +2,6 @@ import { createWebPlatformAdapter, isSafeHttpUrl, type PlatformAdapter } from '@
 import {
   clearClipboardIfMatching,
   extractDesktopError,
-  getKeychainSecret,
   openExternalUrlNative,
   pickTextFileNative,
   saveTextFileNative,
@@ -12,9 +11,6 @@ import {
 export interface TauriPlatformAdapterOptions {
   deviceName?: string;
   getClipboardClearSeconds: () => number;
-  getKeychainUnlockAccount?: () => string | null;
-  keychainAvailable?: boolean;
-  keychainBackendLabel?: string;
 }
 
 function parseAcceptExtensions(accept?: string): string[] | undefined {
@@ -37,11 +33,6 @@ export function createTauriPlatformAdapter(
   options: TauriPlatformAdapterOptions,
 ): PlatformAdapter {
   const webFallback = createWebPlatformAdapter();
-  const unlockAccount = options.getKeychainUnlockAccount?.() ?? null;
-  const keychainLabel = options.keychainBackendLabel
-    ? `使用 ${options.keychainBackendLabel} 快速解锁`
-    : '使用系统钥匙串快速解锁';
-
   return {
     platform: 'desktop',
     deviceName: options.deviceName || 'ZeroVault 桌面端',
@@ -100,16 +91,5 @@ export function createTauriPlatformAdapter(
       }
     },
 
-    ...(options.keychainAvailable && unlockAccount
-      ? {
-          biometricUnlock: {
-            available: true,
-            label: keychainLabel,
-            unlock: async () => {
-              return getKeychainSecret(unlockAccount);
-            },
-          },
-        }
-      : {}),
   };
 }

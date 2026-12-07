@@ -743,6 +743,20 @@ pub fn storage_get_server_url(state: State<'_, AppState>) -> DesktopResult<Optio
 
 #[tauri::command]
 pub fn storage_set_server_url(url: String, state: State<'_, AppState>) -> DesktopResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _transition = state.local_unlock_transition.lock().unwrap();
+        if let Some(account) = state
+            .store
+            .get_account()?
+            .filter(|account| account.server_url != url)
+        {
+            state.session_key.clear();
+            state.store.set_server_url(&url)?;
+            crate::keychain::mac::revoke(&account);
+            return Ok(());
+        }
+    }
     state.store.set_server_url(&url)
 }
 
@@ -756,6 +770,22 @@ pub fn storage_set_account(
     account: Option<AccountMeta>,
     state: State<'_, AppState>,
 ) -> DesktopResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _transition = state.local_unlock_transition.lock().unwrap();
+        if let Some(previous) = state.store.get_account()?.filter(|previous| {
+            account.as_ref().is_none_or(|next| {
+                previous.user_id != next.user_id
+                    || previous.device_id != next.device_id
+                    || previous.server_url != next.server_url
+            })
+        }) {
+            state.session_key.clear();
+            state.store.set_account(account.as_ref())?;
+            crate::keychain::mac::revoke(&previous);
+            return Ok(());
+        }
+    }
     state.store.set_account(account.as_ref())
 }
 
@@ -835,6 +865,18 @@ pub fn storage_remove_conflict(id: Uuid, state: State<'_, AppState>) -> DesktopR
 
 #[tauri::command]
 pub fn storage_clear_vault_data(state: State<'_, AppState>) -> DesktopResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _transition = state.local_unlock_transition.lock().unwrap();
+        let previous = state.store.get_account()?;
+        state.session_key.clear();
+        state.store.clear_vault_data()?;
+        if let Some(previous) = previous {
+            crate::keychain::mac::revoke(&previous);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     state.store.clear_vault_data()
 }
 

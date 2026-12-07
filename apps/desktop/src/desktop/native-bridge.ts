@@ -7,12 +7,6 @@ export interface DesktopDeviceInfo {
   arch: string;
 }
 
-export interface KeychainStatus {
-  available: boolean;
-  backend: string;
-  detail: string;
-}
-
 export interface PickedTextFile {
   name: string;
   content: string;
@@ -123,26 +117,6 @@ export function pickTextFileNative(
   return invokeDesktop<PickedTextFile | null>('desktop_pick_text_file', {
     extensions: extensions ?? null,
   });
-}
-
-export function getKeychainStatus(): Promise<KeychainStatus> {
-  return invokeDesktop<KeychainStatus>('keychain_status');
-}
-
-export function setKeychainSecret(account: string, secret: string): Promise<void> {
-  return invokeDesktop<void>('keychain_set_secret', { account, secret });
-}
-
-export function getKeychainSecret(account: string): Promise<string | null> {
-  return invokeDesktop<string | null>('keychain_get_secret', { account });
-}
-
-export function hasKeychainSecret(account: string): Promise<boolean> {
-  return invokeDesktop<boolean>('keychain_has_secret', { account });
-}
-
-export function deleteKeychainSecret(account: string): Promise<void> {
-  return invokeDesktop<void>('keychain_delete_secret', { account });
 }
 
 export function getDesktopRuntimeStatus(): Promise<DesktopRuntimeStatus> {

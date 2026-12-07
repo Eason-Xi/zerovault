@@ -18,6 +18,9 @@ import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { PasswordStrengthBar } from '../components/PasswordStrengthBar.js';
 import { formatDateTime } from '../utils/itemHelpers.js';
 
+import { LocalUnlockSettings } from './LocalUnlockSettings.js';
+import type { LocalUnlockAdapter } from '../platform.js';
+
 export function SettingsModal({
   session,
   email,
@@ -26,6 +29,7 @@ export function SettingsModal({
   clipboardClearSeconds,
   theme,
   syncStatus,
+  localUnlock,
   onClose,
   onNotify,
 }: {
@@ -36,6 +40,7 @@ export function SettingsModal({
   clipboardClearSeconds: number;
   theme: ThemePreference;
   syncStatus: SyncStatus;
+  localUnlock?: LocalUnlockAdapter;
   onClose: () => void;
   onNotify: (kind: 'info' | 'success' | 'error', text: string) => void;
 }) {
@@ -144,6 +149,7 @@ export function SettingsModal({
             </button>
           </div>
 
+          {tab === 'general' && localUnlock ? <LocalUnlockSettings adapter={localUnlock} /> : null}
           {tab === 'general' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div className="zv-card" style={{ padding: 14 }}>
