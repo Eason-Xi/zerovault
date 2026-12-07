@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::auth::{JwtCodec, ServerVerifier};
@@ -9,6 +10,9 @@ use crate::config::ServerConfig;
 use crate::ratelimit::RateLimiter;
 use crate::storage::{SqliteStorage, Storage};
 use crate::ws::WsHub;
+
+/// 未认证 WebSocket 首帧握手全局并发上限（防止半开挂起连接耗尽资源）
+pub const MAX_PENDING_WS_HANDSHAKES: usize = 512;
 
 /// 服务端共享应用状态
 #[derive(Clone)]
@@ -20,18 +24,19 @@ pub struct AppState {
     pub verifier: ServerVerifier,
     pub rate_limiter: Arc<RateLimiter>,
     pub ws_hub: Arc<WsHub>,
+    pub ws_handshake_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
     /// 根据配置与存储后端构建完整状态，development 模式下自动生成并持久化本地密钥
     pub async fn initialize(config: ServerConfig, storage: Arc<dyn Storage>) -> anyhow::Result<Self> {
         let jwt_secret = match &config.jwt_secret {
-            Some(s) => Zeroizing::new(s.clone()),
+            Some(s) => s.clone(),
             None => Zeroizing::new(load_or_generate_secret(&*storage, "jwt_secret").await?),
         };
 
         let prelogin_pepper = match &config.prelogin_pepper {
-            Some(s) => Zeroizing::new(s.clone()),
+            Some(s) => s.clone(),
             None => Zeroizing::new(load_or_generate_secret(&*storage, "prelogin_pepper").await?),
         };
 
@@ -46,6 +51,7 @@ impl AppState {
             .map_err(|e| anyhow::anyhow!("初始化服务端哈希器失败: {}", e.message))?;
         let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit_per_min));
         let ws_hub = Arc::new(WsHub::new());
+        let ws_handshake_semaphore = Arc::new(Semaphore::new(MAX_PENDING_WS_HANDSHAKES));
 
         Ok(Self {
             config: Arc::new(config),
@@ -55,6 +61,7 @@ impl AppState {
             verifier,
             rate_limiter,
             ws_hub,
+            ws_handshake_semaphore,
         })
     }
 

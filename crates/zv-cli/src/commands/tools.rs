@@ -204,6 +204,23 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &[
     "GLIBC_",
     "GCONV_",
     "HOSTALIASES",
+    "_JAVA_",
+    "JAVA_",
+    "JDK_",
+    "DOTNET_",
+    "CORECLR_",
+    "GIT_",
+    "BUN_",
+    "DENO_",
+    "CARGO_",
+    "NPM_CONFIG_",
+    "CURL_",
+    "PYTHON",
+    "NODE_",
+    "RUBY",
+    "PERL",
+    "OPENSSL_",
+    "SSL_",
 ];
 
 const BLOCKED_ENV_NAMES: &[&str] = &[
@@ -211,26 +228,38 @@ const BLOCKED_ENV_NAMES: &[&str] = &[
     "IFS",
     "ENV",
     "BASH_ENV",
+    "ZDOTDIR",
+    "FPATH",
     "CDPATH",
     "SHELLOPTS",
     "PS4",
     "PROMPT_COMMAND",
+    "_JAVA_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
     "NODE_OPTIONS",
     "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
     "PYTHONPATH",
     "PYTHONSTARTUP",
     "PYTHONHOME",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "WGETRC",
+    "NETRC",
     "RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
+    "RUSTC",
     "RUSTC_WRAPPER",
+    "CC",
+    "CXX",
     "RUBYOPT",
     "RUBYLIB",
     "PERL5OPT",
     "PERL5LIB",
-    "JAVA_TOOL_OPTIONS",
-    "JDK_JAVA_OPTIONS",
     "OPENSSL_CONF",
     "OPENSSL_ENGINES",
+    "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
     "SSH_ASKPASS",
@@ -286,9 +315,19 @@ pub fn cmd_env_run(store: &LocalStore, data_dir: &Path, args: EnvRunArgs) -> Res
         }
     }
 
+    let allowlist: Vec<String> = args
+        .only
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     match &item.data {
         ItemData::ApiKey { env, .. } => {
             for e in env {
+                if !allowlist.is_empty() && !allowlist.iter().any(|allowed| allowed == &e.key) {
+                    continue;
+                }
                 validate_injected_env_name(&e.key)?;
                 cmd.env(&e.key, &e.value);
             }
@@ -300,13 +339,19 @@ pub fn cmd_env_run(store: &LocalStore, data_dir: &Path, args: EnvRunArgs) -> Res
             ..
         } => {
             if let Some(u) = username {
-                cmd.env("ZV_USERNAME", u);
+                if allowlist.is_empty() || allowlist.iter().any(|a| a == "ZV_USERNAME") {
+                    cmd.env("ZV_USERNAME", u);
+                }
             }
             if let Some(p) = password {
-                cmd.env("ZV_PASSWORD", p);
+                if allowlist.is_empty() || allowlist.iter().any(|a| a == "ZV_PASSWORD") {
+                    cmd.env("ZV_PASSWORD", p);
+                }
             }
             if let Some(t) = totp {
-                cmd.env("ZV_TOTP_SECRET", t);
+                if allowlist.is_empty() || allowlist.iter().any(|a| a == "ZV_TOTP_SECRET") {
+                    cmd.env("ZV_TOTP_SECRET", t);
+                }
             }
         }
         _ => bail!("`zv env run` 仅支持 ApiKey 或 Login 类型条目"),

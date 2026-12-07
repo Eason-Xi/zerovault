@@ -22,6 +22,10 @@ pub const WRAPPED_KEY_CT_LEN: usize = KEY_LEN + 16;
 pub const MAX_RECORD_CT_LEN: usize = 256 * 1024;
 /// 已使用 Refresh Token 历史保留天数
 const USED_TOKEN_RETENTION_DAYS: i64 = 90;
+/// 已撤销或已过期设备会话历史保留天数
+const STALE_DEVICE_RETENTION_DAYS: i64 = 30;
+/// 单用户最大活跃设备会话数（超出时自动撤销最久未活跃的旧设备）
+const MAX_ACTIVE_DEVICES_PER_USER: i64 = 64;
 
 /// 基于 SQLite（`rusqlite` bundled + WAL 模式）的零外置依赖存储实现
 #[derive(Clone)]
@@ -550,24 +554,55 @@ impl Storage for SqliteStorage {
 
     fn create_device(&self, device: DeviceRecord) -> BoxFuture<'_, ()> {
         Box::pin(self.run_blocking(move |conn| {
-            conn.execute(
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(ApiError::internal)?;
+
+            let uid_s = device.user_id.to_string();
+            let now_s = device.created_at.to_rfc3339();
+            let stale_cutoff =
+                (device.created_at - Duration::days(STALE_DEVICE_RETENTION_DAYS)).to_rfc3339();
+
+            // 惰性清理早已过期或早已吊销超过保留期的陈旧设备记录，防止 devices 表无限膨胀
+            let _ = tx.execute(
+                "DELETE FROM devices
+                 WHERE user_id = ?1
+                   AND (refresh_expires_at < ?2 OR (revoked != 0 AND last_seen_at < ?2))",
+                params![&uid_s, &stale_cutoff],
+            );
+
+            // 若活跃设备达到配额上限，自动将最旧未活跃设备置为已撤销
+            let _ = tx.execute(
+                "UPDATE devices SET revoked = 1
+                 WHERE id IN (
+                     SELECT id FROM devices
+                     WHERE user_id = ?1 AND revoked = 0 AND refresh_expires_at > ?2
+                     ORDER BY last_seen_at DESC
+                     LIMIT -1 OFFSET ?3
+                 )",
+                params![&uid_s, &now_s, MAX_ACTIVE_DEVICES_PER_USER - 1],
+            );
+
+            tx.execute(
                 "INSERT INTO devices (
                     id, user_id, device_name, platform, refresh_token_hash,
                     refresh_expires_at, revoked, created_at, last_seen_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     device.id.to_string(),
-                    device.user_id.to_string(),
+                    &uid_s,
                     device.device_name,
                     device.platform,
                     device.refresh_token_hash,
                     device.refresh_expires_at.to_rfc3339(),
                     i64::from(device.revoked),
-                    device.created_at.to_rfc3339(),
+                    &now_s,
                     device.last_seen_at.to_rfc3339(),
                 ],
             )
             .map_err(ApiError::internal)?;
+
+            tx.commit().map_err(ApiError::internal)?;
             Ok(())
         }))
     }
@@ -771,6 +806,7 @@ impl Storage for SqliteStorage {
         new_kdf_salt: String,
         new_auth_hash: String,
         new_wrapped_vault_key: CipherEnvelope,
+        new_recovery: Option<(String, CipherEnvelope)>,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, ()> {
         Box::pin(self.run_blocking(move |conn| {
@@ -782,21 +818,46 @@ impl Storage for SqliteStorage {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(ApiError::internal)?;
 
-            tx.execute(
-                "UPDATE users
-                 SET kdf_json = ?1, kdf_salt = ?2, auth_verifier_hash = ?3,
-                     master_wrapped_vault_key_json = ?4, updated_at = ?5
-                 WHERE id = ?6",
-                params![
-                    kdf_json,
-                    new_kdf_salt,
-                    new_auth_hash,
-                    wrap_json,
-                    now.to_rfc3339(),
-                    user_id.to_string(),
-                ],
-            )
-            .map_err(ApiError::internal)?;
+            if let Some((new_rec_hash, new_rec_wrap)) = new_recovery {
+                let rec_wrap_json =
+                    serde_json::to_string(&new_rec_wrap).map_err(ApiError::internal)?;
+                tx.execute(
+                    "UPDATE users
+                     SET kdf_json = ?1, kdf_salt = ?2, auth_verifier_hash = ?3,
+                         master_wrapped_vault_key_json = ?4,
+                         recovery_auth_verifier_hash = ?5,
+                         recovery_wrapped_vault_key_json = ?6,
+                         updated_at = ?7
+                     WHERE id = ?8",
+                    params![
+                        kdf_json,
+                        new_kdf_salt,
+                        new_auth_hash,
+                        wrap_json,
+                        new_rec_hash,
+                        rec_wrap_json,
+                        now.to_rfc3339(),
+                        user_id.to_string(),
+                    ],
+                )
+                .map_err(ApiError::internal)?;
+            } else {
+                tx.execute(
+                    "UPDATE users
+                     SET kdf_json = ?1, kdf_salt = ?2, auth_verifier_hash = ?3,
+                         master_wrapped_vault_key_json = ?4, updated_at = ?5
+                     WHERE id = ?6",
+                    params![
+                        kdf_json,
+                        new_kdf_salt,
+                        new_auth_hash,
+                        wrap_json,
+                        now.to_rfc3339(),
+                        user_id.to_string(),
+                    ],
+                )
+                .map_err(ApiError::internal)?;
+            }
 
             tx.execute(
                 "UPDATE devices SET revoked = 1 WHERE user_id = ?1",
@@ -805,6 +866,35 @@ impl Storage for SqliteStorage {
             .map_err(ApiError::internal)?;
 
             tx.commit().map_err(ApiError::internal)?;
+            Ok(())
+        }))
+    }
+
+    fn rotate_recovery_atomic(
+        &self,
+        user_id: Uuid,
+        new_recovery_auth_hash: String,
+        new_recovery_wrapped_vault_key: CipherEnvelope,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(self.run_blocking(move |conn| {
+            let rec_wrap_json = serde_json::to_string(&new_recovery_wrapped_vault_key)
+                .map_err(ApiError::internal)?;
+
+            conn.execute(
+                "UPDATE users
+                 SET recovery_auth_verifier_hash = ?1,
+                     recovery_wrapped_vault_key_json = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![
+                    new_recovery_auth_hash,
+                    rec_wrap_json,
+                    now.to_rfc3339(),
+                    user_id.to_string(),
+                ],
+            )
+            .map_err(ApiError::internal)?;
             Ok(())
         }))
     }

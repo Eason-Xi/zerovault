@@ -693,6 +693,55 @@ async fn cli_security_audit_regressions() {
     .await;
     assert_ne!(env_path.code, 0, "PATH 覆盖必须被拒绝");
 
+    // NEW-04: _JAVA_OPTIONS / GIT_CONFIG_COUNT 拦截与 --only 白名单最小特权过滤
+    assert_ok(
+        &run_zv(
+            dir_a.path(),
+            Some(&sess_a),
+            &[
+                "add",
+                "--type",
+                "api_key",
+                "--name",
+                "MixedEnv",
+                "--env",
+                "SAFE_KEY=ok_123",
+                "--env",
+                "_JAVA_OPTIONS=-Xmx1g",
+            ],
+        )
+        .await,
+        "add MixedEnv",
+    );
+    let env_java_blocked = run_zv(
+        dir_a.path(),
+        Some(&sess_a),
+        &["env", "run", "--item", "MixedEnv", "--", "true"],
+    )
+    .await;
+    assert_ne!(env_java_blocked.code, 0, "_JAVA_OPTIONS 必须被黑名单拒绝");
+
+    // 使用 --only 仅注入白名单 SAFE_KEY，跳过未选中的字段
+    let env_only_ok = run_zv(
+        dir_a.path(),
+        Some(&sess_a),
+        &[
+            "env",
+            "run",
+            "--item",
+            "MixedEnv",
+            "--only",
+            "SAFE_KEY",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s' \"${SAFE_KEY:-NONE}\" \"${_JAVA_OPTIONS:-EMPTY}\"",
+        ],
+    )
+    .await;
+    assert_ok(&env_only_ok, "NEW-04 --only whitelist env run");
+    assert_eq!(env_only_ok.stdout, "ok_123|EMPTY");
+
     // 4. AUD-08 & AUD-10: 软删除过滤 + 原子 0600 导出 + 拒绝符号链接 + ZV_BACKUP_PASSWORD 与 ZV_MASTER_PASSWORD 隔离
     assert_ok(
         &run_zv(dir_a.path(), Some(&sess_a), &["delete", "TrashMe"]).await,
@@ -877,6 +926,17 @@ async fn cli_security_audit_regressions() {
     )
     .await;
     assert_ok(&rec_out, "AUD-10 recover via file and stdin");
+
+    // NEW-08: zv lock 清理会话时若 session.enc 为符号链接，绝不覆写破坏目标文件
+    #[cfg(unix)]
+    {
+        let dir_sym = TempDir::new().unwrap();
+        let victim = dir_sym.path().join("important.key");
+        std::fs::write(&victim, b"DO_NOT_ZEROIZE").unwrap();
+        std::os::unix::fs::symlink(&victim, dir_sym.path().join("session.enc")).unwrap();
+        let _ = run_zv(dir_sym.path(), None, &["lock"]).await;
+        assert_eq!(std::fs::read(&victim).unwrap(), b"DO_NOT_ZEROIZE");
+    }
 
     server_handle.abort();
 }

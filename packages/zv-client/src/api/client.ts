@@ -25,6 +25,8 @@ import type {
   RevokeDeviceResponse,
   RotatePasswordRequest,
   RotatePasswordResponse,
+  RotateRecoveryRequest,
+  RotateRecoveryResponse,
 } from '../types/api.js';
 
 export interface AuthTokenState {
@@ -41,13 +43,80 @@ export type FetchLike = (
 export interface ApiClientOptions {
   serverUrl?: string;
   fetchFn?: FetchLike;
+  /** 是否允许向非本地回环地址发起明文 HTTP 请求（生产默认 false，防止元数据与令牌在公网裸奔） */
+  allowInsecureHttp?: boolean;
   getAuthTokens?: () => AuthTokenState | null;
   onTokensRefreshed?: (session: AuthSessionResponse) => Promise<void> | void;
   onSessionRevoked?: (error: ZvApiError) => Promise<void> | void;
 }
 
-function normalizeServerUrl(url: string): string {
-  return url.trim().replace(/\/+$/, '');
+/**
+ * 判断主机名是否属于本地安全回环地址（RFC 8252 / W3C Secure Contexts）
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower === 'localhost' || lower.endsWith('.localhost')) {
+    return true;
+  }
+  if (lower === '[::1]' || lower === '::1') {
+    return true;
+  }
+  if (/^127(?:\.\d{1,3}){3}$/.test(lower)) {
+    return lower
+      .split('.')
+      .every((octet) => Number.parseInt(octet, 10) >= 0 && Number.parseInt(octet, 10) <= 255);
+  }
+  return false;
+}
+
+/**
+ * 校验并规范化服务端基础地址：
+ * - 仅允许 https: 或本地回环 http:（除非显式开启 allowInsecureHttp）
+ * - 拒绝内嵌用户名/密码凭据或非法 URL
+ */
+export function validateServerUrl(
+  url: string,
+  options?: { allowInsecureHttp?: boolean },
+): string {
+  const clean = url.trim().replace(/\/+$/, '');
+  if (!clean) {
+    return '';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new ZvApiError(0, 'INVALID_SERVER_URL', '无效的 ZeroVault 服务端地址格式');
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    throw new ZvApiError(
+      0,
+      'INVALID_SERVER_URL',
+      '服务端地址仅支持 HTTPS（或本地回环 HTTP）协议',
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new ZvApiError(0, 'INVALID_SERVER_URL', '服务端地址中禁止内嵌用户名或密码');
+  }
+
+  if (
+    protocol === 'http:' &&
+    !options?.allowInsecureHttp &&
+    !isLoopbackHostname(parsed.hostname)
+  ) {
+    throw new ZvApiError(
+      0,
+      'INSECURE_HTTP_FORBIDDEN',
+      API_ERROR_MESSAGES_ZH.INSECURE_HTTP_FORBIDDEN!,
+    );
+  }
+
+  return clean;
 }
 
 /**
@@ -59,21 +128,33 @@ function normalizeServerUrl(url: string): string {
 export class ApiClient {
   private serverUrl: string;
   private readonly fetchFn: FetchLike;
+  private readonly allowInsecureHttp: boolean;
   private getAuthTokens?: () => AuthTokenState | null;
   private onTokensRefreshed?: (session: AuthSessionResponse) => Promise<void> | void;
   private onSessionRevoked?: (error: ZvApiError) => Promise<void> | void;
   private refreshInFlight: Promise<AuthSessionResponse> | null = null;
 
   constructor(options: ApiClientOptions = {}) {
-    this.serverUrl = options.serverUrl ? normalizeServerUrl(options.serverUrl) : '';
+    this.allowInsecureHttp = options.allowInsecureHttp ?? Boolean(options.fetchFn);
+    this.serverUrl = options.serverUrl
+      ? validateServerUrl(options.serverUrl, {
+          allowInsecureHttp: this.allowInsecureHttp,
+        })
+      : '';
     this.fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.getAuthTokens = options.getAuthTokens;
     this.onTokensRefreshed = options.onTokensRefreshed;
     this.onSessionRevoked = options.onSessionRevoked;
   }
 
+  isInsecureHttpAllowed(): boolean {
+    return this.allowInsecureHttp;
+  }
+
   setServerUrl(url: string): void {
-    this.serverUrl = normalizeServerUrl(url);
+    this.serverUrl = validateServerUrl(url, {
+      allowInsecureHttp: this.allowInsecureHttp,
+    });
   }
 
   getServerUrl(): string {
@@ -110,7 +191,9 @@ export class ApiClient {
     if (!this.serverUrl) {
       throw new ZvApiError(0, 'NO_SERVER_URL', '尚未配置 ZeroVault 服务端地址');
     }
-    return this.serverUrl;
+    return validateServerUrl(this.serverUrl, {
+      allowInsecureHttp: this.allowInsecureHttp,
+    });
   }
 
   private async parseErrorResponse(res: Response): Promise<ZvApiError> {
@@ -347,6 +430,13 @@ export class ApiClient {
 
   rotatePassword(req: RotatePasswordRequest): Promise<RotatePasswordResponse> {
     return this.authedRequest<RotatePasswordResponse>('/api/v1/auth/rotate-password', {
+      method: 'POST',
+      body: req,
+    });
+  }
+
+  rotateRecovery(req: RotateRecoveryRequest): Promise<RotateRecoveryResponse> {
+    return this.authedRequest<RotateRecoveryResponse>('/api/v1/auth/rotate-recovery', {
       method: 'POST',
       body: req,
     });

@@ -187,11 +187,17 @@ export async function handleContextMenuClick(
   }
   if (menuId === CONTEXT_MENU_IDS.GEN_AND_COPY) {
     if (!tab?.id) return;
+    const snap = await engine.buildStateSnapshot();
+    const clearSecs = snap.preferences.clipboardClearSeconds;
     const password = await engine.generatePassword();
-    await sendCommandToTab(tab.id, {
+    const sent = await sendCommandToTab(tab.id, {
       type: 'BG_CMD_COPY_TEXT',
       text: password,
       label: '强密码',
+      clearSeconds: clearSecs,
     });
+    if (sent && clearSecs > 0) {
+      await engine.scheduleClipboardClear(clearSecs);
+    }
   }
 }

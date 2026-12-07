@@ -73,12 +73,28 @@ export interface RecoveryResetPayload {
   new_kdf_salt: string;
   new_auth_verifier: string;
   new_master_wrapped_vault_key: CipherEnvelope;
+  new_recovery_auth_verifier?: string | null;
+  new_recovery_wrapped_vault_key?: CipherEnvelope | null;
 }
 
 /** prepareRecoveryComplete 返回结果 */
 export interface PrepareRecoveryCompleteResult {
   payload: RecoveryResetPayload;
   vault_key_b64: string;
+  new_recovery_key_formatted?: string;
+}
+
+/** 独立轮换恢复码载荷 */
+export interface RecoveryRotationPayload {
+  auth_verifier: string;
+  new_recovery_auth_verifier: string;
+  new_recovery_wrapped_vault_key: CipherEnvelope;
+}
+
+/** prepareRotateRecovery 返回结果 */
+export interface PrepareRotateRecoveryResult {
+  payload: RecoveryRotationPayload;
+  recovery_key_formatted: string;
 }
 
 /** 加密单条密码库记录参数 */

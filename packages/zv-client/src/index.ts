@@ -19,6 +19,8 @@ export { IndexedDbStorage } from './storage/indexeddb.js';
 
 export {
   ApiClient,
+  isLoopbackHostname,
+  validateServerUrl,
   type ApiClientOptions,
   type AuthTokenState,
   type FetchLike,

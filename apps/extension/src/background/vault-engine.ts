@@ -19,12 +19,14 @@ import {
   type SyncStatus,
   type TotpCode,
   type UpdateItemPatch,
+  validateServerUrl,
   type VaultItem,
   type VaultSessionStatus,
   zeroizeBytes,
 } from '@zerovault/client';
 import {
   ALARM_AUTO_LOCK,
+  ALARM_CLIPBOARD_CLEAR,
   ALARM_PERIODIC_SYNC,
   DEFAULT_EXTENSION_PREFERENCES,
   DEFAULT_SERVER_URL,
@@ -67,8 +69,10 @@ export interface ExtensionVaultEngineOptions {
   sessionStore?: SessionVaultKeyStore;
   alarms?: AlarmsAdapter;
   fetchFn?: FetchLike;
+  allowInsecureHttp?: boolean;
   defaultServerUrl?: string;
   onStateChanged?: () => Promise<void> | void;
+  onClearClipboard?: () => Promise<boolean> | boolean;
 }
 
 /**
@@ -87,7 +91,9 @@ export class ExtensionVaultEngine {
 
   private readonly alarms: AlarmsAdapter;
   private readonly defaultServerUrl: string;
+  private readonly fetchFn?: FetchLike;
   private readonly onStateChanged?: () => Promise<void> | void;
+  private readonly onClearClipboard?: () => Promise<boolean> | boolean;
 
   private initPromise: Promise<void> | null = null;
   private ready = false;
@@ -103,6 +109,7 @@ export class ExtensionVaultEngine {
   private vaultKeyBytes: Uint8Array | null = null;
   private unlockedAt = 0;
   private lastActivityAt = 0;
+  private pendingClipboardClear = false;
 
   private items: VaultItem[] = [];
   private sessionNotice: string | null = null;
@@ -113,11 +120,14 @@ export class ExtensionVaultEngine {
     this.sessionStore = options.sessionStore ?? new SessionVaultKeyStore();
     this.alarms = options.alarms ?? defaultAlarmsAdapter;
     this.defaultServerUrl = options.defaultServerUrl ?? DEFAULT_SERVER_URL;
+    this.fetchFn = options.fetchFn;
     this.onStateChanged = options.onStateChanged;
+    this.onClearClipboard = options.onClearClipboard;
 
     this.api = new ApiClient({
       serverUrl: this.defaultServerUrl,
       fetchFn: options.fetchFn,
+      allowInsecureHttp: options.allowInsecureHttp,
       getAuthTokens: () =>
         this.account
           ? {
@@ -207,19 +217,25 @@ export class ExtensionVaultEngine {
 
   private async doInitialize(): Promise<void> {
     await Promise.all([this.sessionStore.init(), this.crypto.init?.()]);
-    const [storedUrl, storedAccount, prefs, extPrefs, sessionState] = await Promise.all([
-      this.storage.getServerUrl(),
-      this.storage.getAccount(),
-      this.storage.getPreferences(),
-      this.storage.getExtensionPreferences(),
-      this.sessionStore.load(),
-    ]);
+    const [storedUrl, storedAccount, prefs, extPrefs, sessionState, clipboardClearAt] =
+      await Promise.all([
+        this.storage.getServerUrl(),
+        this.storage.getAccount(),
+        this.storage.getPreferences(),
+        this.storage.getExtensionPreferences(),
+        this.sessionStore.load(),
+        this.sessionStore.loadClipboardClearAt(),
+      ]);
 
     this.preferences = prefs;
     this.extPreferences = extPrefs;
     this.serverUrl = storedAccount?.serverUrl || storedUrl || this.defaultServerUrl;
     this.api.setServerUrl(this.serverUrl);
     this.account = storedAccount;
+
+    if (clipboardClearAt !== null && Date.now() >= clipboardClearAt) {
+      await this.executeClipboardClear();
+    }
 
     await this.syncEngine.refreshCountsFromStorage();
 
@@ -245,6 +261,10 @@ export class ExtensionVaultEngine {
       await this.reloadDecryptedCache();
       await this.scheduleUnlockedAlarms(sessionState.lockAt);
     } else {
+      if (sessionState) {
+        // 清理账户不匹配的历史残留会话密钥（FIN-06）
+        await this.sessionStore.clear();
+      }
       this.status = 'locked';
     }
 
@@ -300,10 +320,63 @@ export class ExtensionVaultEngine {
     await this.persistSessionAndScheduleAlarms();
   }
 
+  private async executeClipboardClear(): Promise<void> {
+    await this.alarms.clear(ALARM_CLIPBOARD_CLEAR);
+    let cleared = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText('');
+        cleared = true;
+      } catch {
+        // Service Worker 无焦点 DOM，继续尝试活跃标签页桥接
+      }
+    }
+    if (!cleared && this.onClearClipboard) {
+      try {
+        cleared = Boolean(await this.onClearClipboard());
+      } catch {
+        cleared = false;
+      }
+    }
+    if (cleared) {
+      this.pendingClipboardClear = false;
+      await this.sessionStore.clearClipboardState();
+    } else {
+      // 留待下次 Popup 打开有焦点时立即补清
+      this.pendingClipboardClear = true;
+    }
+  }
+
+  async scheduleClipboardClear(clearSeconds: number): Promise<boolean> {
+    await this.ensureReady();
+    if (!Number.isFinite(clearSeconds) || clearSeconds <= 0) {
+      this.pendingClipboardClear = false;
+      await this.alarms.clear(ALARM_CLIPBOARD_CLEAR);
+      await this.sessionStore.clearClipboardState();
+      return false;
+    }
+    const clearAt = Date.now() + Math.trunc(clearSeconds) * 1000;
+    this.pendingClipboardClear = false;
+    await this.sessionStore.saveClipboardClearAt(clearAt);
+    await this.alarms.create(ALARM_CLIPBOARD_CLEAR, { when: clearAt });
+    return true;
+  }
+
+  async ackClipboardCleared(): Promise<void> {
+    await this.ensureReady();
+    this.pendingClipboardClear = false;
+    await this.alarms.clear(ALARM_CLIPBOARD_CLEAR);
+    await this.sessionStore.clearClipboardState();
+  }
+
   async handleAlarm(name: string): Promise<void> {
     await this.ensureReady();
     if (name === ALARM_AUTO_LOCK) {
       await this.lock();
+      return;
+    }
+    if (name === ALARM_CLIPBOARD_CLEAR) {
+      await this.executeClipboardClear();
       return;
     }
     if (name === ALARM_PERIODIC_SYNC && this.status === 'unlocked') {
@@ -313,7 +386,12 @@ export class ExtensionVaultEngine {
 
   async setServerUrl(url: string): Promise<string> {
     await this.ensureReady();
-    const clean = url.trim().replace(/\/+$/, '');
+    const clean = validateServerUrl(url, {
+      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+    });
+    if (this.account && clean !== this.account.serverUrl) {
+      throw new Error('请先退出当前账户后再修改服务端地址');
+    }
     this.serverUrl = clean;
     this.api.setServerUrl(clean);
     await this.storage.setServerUrl(clean);
@@ -321,8 +399,14 @@ export class ExtensionVaultEngine {
   }
 
   async checkServerHealth(serverUrl: string): Promise<HealthResponse> {
-    const clean = serverUrl.trim().replace(/\/+$/, '');
-    const probe = new ApiClient({ serverUrl: clean });
+    const clean = validateServerUrl(serverUrl, {
+      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+    });
+    const probe = new ApiClient({
+      serverUrl: clean,
+      fetchFn: this.fetchFn,
+      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+    });
     return probe.health();
   }
 
@@ -330,6 +414,7 @@ export class ExtensionVaultEngine {
     serverUrl: string;
     email: string;
     masterPassword: string;
+    registrationCode?: string;
   }): Promise<{ recoveryKeyFormatted: string }> {
     await this.ensureReady();
     await this.setServerUrl(params.serverUrl);
@@ -342,6 +427,7 @@ export class ExtensionVaultEngine {
 
     const authResp = await this.api.register({
       ...prepared.bundle,
+      ...(params.registrationCode ? { registration_code: params.registrationCode } : {}),
       device_name: 'ZeroVault Browser Extension',
       platform: 'extension',
     });
@@ -488,6 +574,10 @@ export class ExtensionVaultEngine {
     this.lastActivityAt = 0;
     this.items = [];
     await this.sessionStore.clear();
+    const clipClearAt = await this.sessionStore.loadClipboardClearAt();
+    if (clipClearAt !== null || this.pendingClipboardClear) {
+      await this.executeClipboardClear();
+    }
     this.status = this.account ? 'locked' : 'unauthenticated';
     await this.notifyChanged();
   }
@@ -511,6 +601,7 @@ export class ExtensionVaultEngine {
     this.status = 'unauthenticated';
     this.sessionNotice = notice;
     await this.sessionStore.clear();
+    await this.executeClipboardClear();
     await this.storage.clearVaultData();
     await this.syncEngine.refreshCountsFromStorage();
     await this.notifyChanged();
@@ -707,6 +798,10 @@ export class ExtensionVaultEngine {
     if (this.status !== 'unlocked') {
       throw new Error('密码库已锁定，请先解锁');
     }
+    const classified = classifyTargetUrl(url);
+    if (!classified.ok) {
+      throw new Error('当前页面协议不支持自动填充');
+    }
     const matches = await this.findMatchingLoginsForUrl(url);
     const target = matches.find((it) => it.id === itemId);
     if (!target || target.data.type !== 'login') {
@@ -728,6 +823,7 @@ export class ExtensionVaultEngine {
       id: target.id,
       username: target.data.username ?? '',
       password: target.data.password ?? '',
+      expectedOrigin: classified.parsed.origin,
       ...(totpCode ? { totpCode } : {}),
     };
   }
@@ -937,6 +1033,7 @@ export class ExtensionVaultEngine {
       matchingItems,
       items: activeItems,
       sessionNotice: this.sessionNotice,
+      ...(this.pendingClipboardClear ? { pendingClipboardClear: true } : {}),
     };
   }
 
@@ -994,6 +1091,9 @@ export class ExtensionVaultEngine {
             record_scope: 'item',
             envelope: row.envelope,
           });
+          if (item.id !== row.id) {
+            continue;
+          }
           if (!isPurgedItem(item)) {
             nextItems.push(item);
           }

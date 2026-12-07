@@ -24,9 +24,10 @@ pub use keys::{
     RecoveryWrapKey, ServerAuthKey, VaultKey, KEY_LEN,
 };
 pub use protocol::{
-    derive_login_material, derive_recovery_material, decrypt_vault_record, encrypt_vault_record,
-    prepare_registration, recover_and_reset_password, rotate_master_password,
-    unwrap_vault_key_with_master, unwrap_vault_key_with_recovery, LoginMaterial,
-    PasswordRotationPayload, RecoveryResetPayload, RegistrationBundle, RegistrationOutput,
+    decrypt_vault_record, derive_login_material, derive_recovery_material, encrypt_vault_record,
+    prepare_registration, recover_and_reset_password, recover_and_rotate_recovery_key,
+    rotate_master_password, rotate_recovery_key, unwrap_vault_key_with_master,
+    unwrap_vault_key_with_recovery, LoginMaterial, PasswordRotationPayload, RecoveryResetPayload,
+    RecoveryRotationOutput, RecoveryRotationPayload, RegistrationBundle, RegistrationOutput,
 };
 pub use recovery::{format_recovery_key, generate_recovery_key, parse_recovery_key};

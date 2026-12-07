@@ -55,6 +55,7 @@ export interface ExtensionStateSnapshot {
   matchingItems: VaultItem[];
   items: VaultItem[];
   sessionNotice: string | null;
+  pendingClipboardClear?: boolean;
 }
 
 /** Content Script 查询当前页内联上下文结果 */
@@ -74,6 +75,7 @@ export interface FillCredentialPayload {
   username: string;
   password: string;
   totpCode?: string;
+  expectedOrigin?: string;
 }
 
 /** 提交表单后的保存/更新决策 */
@@ -90,7 +92,13 @@ export type ExtensionPageRequest =
   | { type: 'EXT_CHECK_HEALTH'; serverUrl: string }
   | { type: 'EXT_SET_SERVER_URL'; serverUrl: string }
   | { type: 'EXT_LOGIN'; serverUrl: string; email: string; masterPassword: string }
-  | { type: 'EXT_REGISTER'; serverUrl: string; email: string; masterPassword: string }
+  | {
+      type: 'EXT_REGISTER';
+      serverUrl: string;
+      email: string;
+      masterPassword: string;
+      registrationCode?: string;
+    }
   | { type: 'EXT_UNLOCK'; masterPassword: string }
   | { type: 'EXT_LOCK' }
   | { type: 'EXT_LOGOUT' }
@@ -108,6 +116,8 @@ export type ExtensionPageRequest =
     }
   | { type: 'EXT_FILL_ACTIVE_TAB'; tabId: number; itemId: string }
   | { type: 'EXT_FILL_GENERATED_PASSWORD'; tabId: number; password: string }
+  | { type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR'; clearSeconds: number }
+  | { type: 'EXT_ACK_CLIPBOARD_CLEARED' }
   | { type: 'EXT_TOUCH_ACTIVITY' };
 
 /** Content Script 发送给 Service Worker 的最小权限消息（严禁携带 URL/hostname 信任源） */
@@ -141,6 +151,10 @@ export type BackgroundToContentCommand =
       type: 'BG_CMD_COPY_TEXT';
       text: string;
       label: string;
+      clearSeconds?: number;
+    }
+  | {
+      type: 'BG_CMD_CLEAR_CLIPBOARD';
     }
   | {
       type: 'BG_CMD_STATE_CHANGED';
@@ -173,6 +187,8 @@ export type ExtensionMessageResultMap = {
   EXT_UPDATE_PREFERENCES: ExtensionStateSnapshot;
   EXT_FILL_ACTIVE_TAB: { filled: boolean };
   EXT_FILL_GENERATED_PASSWORD: { filled: boolean };
+  EXT_SCHEDULE_CLIPBOARD_CLEAR: { scheduled: boolean };
+  EXT_ACK_CLIPBOARD_CLEARED: { cleared: boolean };
   EXT_TOUCH_ACTIVITY: { ok: true };
   CS_GET_PAGE_CONTEXT: ContentPageContext;
   CS_REQUEST_FILL_CREDENTIAL: FillCredentialPayload;

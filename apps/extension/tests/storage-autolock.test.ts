@@ -176,5 +176,29 @@ describe('ChromeStorageProvider 与自动锁定安全生命周期', () => {
     expect(engine2.getStatus()).toBe('locked');
     expect(engine2.inspectVaultKeyBufferForTesting()).toBeNull();
     expect(await sessionStore.load()).toBeNull();
+
+    // FIN-01 & NEW-03: 已登录状态下禁止篡改 serverUrl，且默认拒绝非回环明文 http://
+    await expect(
+      engine2.setServerUrl('https://evil-collector.example.com'),
+    ).rejects.toThrow('退出当前账户');
+
+    // NEW-07: 当 session.setAccessLevel 失败时，拒绝向 storage.session 写入明文密钥
+    const untrustedBase = createMemoryStorageArea();
+    const failingSessionArea = {
+      ...untrustedBase,
+      async setAccessLevel() {
+        throw new Error('AccessLevel unsupported');
+      },
+    };
+    const guardedSessionStore = new SessionVaultKeyStore(failingSessionArea);
+    await guardedSessionStore.save({
+      userId: prepared.bundle.user_id,
+      vaultKeyB64: prepared.vault_key_b64,
+      unlockedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      lockAt: null,
+    });
+    expect(Object.keys(untrustedBase.dump())).toHaveLength(0);
+    expect(await guardedSessionStore.load()).toBeNull();
   });
 });

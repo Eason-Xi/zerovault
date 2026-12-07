@@ -11,6 +11,7 @@ import type {
   PasswordRotationPayload,
   PrepareRecoveryCompleteResult,
   PrepareRegisterResult,
+  PrepareRotateRecoveryResult,
   RecoveryKeyMaterial,
   TotpCode,
   TotpConfig,
@@ -64,7 +65,14 @@ export interface CryptoProvider {
     recoveryWrappedVaultKey: CipherEnvelope;
     newMasterPassword: string;
     newKdf?: KdfParams;
+    rotateRecoveryKey?: boolean;
   }): Promise<PrepareRecoveryCompleteResult>;
+
+  prepareRotateRecovery?(params: {
+    userId: string;
+    vaultKeyB64: string;
+    authVerifier: string;
+  }): Promise<PrepareRotateRecoveryResult>;
 
   encryptRecord(req: EncryptRecordRequest): Promise<CipherEnvelope>;
 

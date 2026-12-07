@@ -61,6 +61,10 @@ export function PopupApp() {
   const refreshState = useCallback(async () => {
     try {
       const snap = await sendExtensionMessage({ type: 'EXT_GET_STATE' });
+      if (snap.pendingClipboardClear && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText('').catch(() => {});
+        await sendExtensionMessage({ type: 'EXT_ACK_CLIPBOARD_CLEARED' }).catch(() => {});
+      }
       setState(snap);
       applyThemePreference(snap.preferences.theme);
       setLoadError(null);
@@ -83,6 +87,12 @@ export function PopupApp() {
       void clipboardRef.current
         ?.copy(text, { label, autoClearSeconds: clearSecs })
         .then(() => {
+          if (clearSecs > 0) {
+            void sendExtensionMessage({
+              type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR',
+              clearSeconds: clearSecs,
+            }).catch(() => {});
+          }
           showToastMessage(
             clearSecs > 0
               ? `已复制${label}（${clearSecs} 秒后自动清空）`
@@ -352,7 +362,10 @@ export function PopupApp() {
               type="button"
               className="zv-btn zv-btn-ghost zv-btn-sm"
               style={{ height: 24, padding: '0 6px' }}
-              onClick={() => void clipboardRef.current?.clearNow()}
+              onClick={() => {
+                void clipboardRef.current?.clearNow();
+                void sendExtensionMessage({ type: 'EXT_ACK_CLIPBOARD_CLEARED' }).catch(() => {});
+              }}
             >
               立即清空
             </button>

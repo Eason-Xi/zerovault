@@ -29,6 +29,7 @@ function bootContentScript(): void {
   let lastNotifiedKey = '';
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
   let lastPromptForm: DetectedAuthForm | null = null;
+  let copyClearTimer: ReturnType<typeof setTimeout> | null = null;
 
   const ui = new ZeroVaultShadowUi({
     onSelectCredential: async (itemId, form) => {
@@ -37,6 +38,10 @@ function bootContentScript(): void {
           type: 'CS_REQUEST_FILL_CREDENTIAL',
           itemId,
         });
+        if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) {
+          ui.showToast('页面来源已变更，已取消自动填充');
+          return;
+        }
         fillAuthForm(form, payload);
         lastPromptForm = form;
       } catch (err) {
@@ -181,6 +186,7 @@ function bootContentScript(): void {
   document.addEventListener(
     'submit',
     (ev) => {
+      if ('isTrusted' in ev && ev.isTrusted === false) return;
       const formEl = ev.target;
       const matched = detectedForms.find((f) => f.container === formEl);
       void inspectAndNotifySubmission(matched);
@@ -191,6 +197,7 @@ function bootContentScript(): void {
   document.addEventListener(
     'click',
     (ev) => {
+      if ('isTrusted' in ev && ev.isTrusted === false) return;
       const target = ev.target as Element | null;
       if (!target) return;
       const btn = target.closest('button, input[type="submit"], [role="button"]');
@@ -209,6 +216,7 @@ function bootContentScript(): void {
   document.addEventListener(
     'keydown',
     (ev) => {
+      if ('isTrusted' in ev && ev.isTrusted === false) return;
       if (ev.key !== 'Enter') return;
       const active = document.activeElement;
       if (!(active instanceof HTMLInputElement)) return;
@@ -235,7 +243,7 @@ function bootContentScript(): void {
     });
   }
 
-  chrome.runtime.onMessage.addListener((rawCmd: unknown, sender) => {
+  chrome.runtime.onMessage.addListener((rawCmd: unknown, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return;
     if (!rawCmd || typeof rawCmd !== 'object' || !('type' in rawCmd)) return;
 
@@ -243,12 +251,17 @@ function bootContentScript(): void {
     detectedForms = detectAuthForms(document);
 
     if (cmd.type === 'BG_CMD_FILL_CREDENTIAL') {
+      const payload = cmd.payload as FillCredentialPayload;
+      if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) {
+        ui.showToast('页面来源已变更，已取消自动填充');
+        return;
+      }
       const form = pickTargetFormForFill();
       if (!form) {
         ui.showToast('当前页面未检测到可填充的登录表单');
         return;
       }
-      const outcome = fillAuthForm(form, cmd.payload as FillCredentialPayload);
+      const outcome = fillAuthForm(form, payload);
       if (outcome.filledUsername || outcome.filledPassword || outcome.filledOtp) {
         lastPromptForm = form;
         ui.closePopover();
@@ -270,9 +283,37 @@ function bootContentScript(): void {
       if (navigator.clipboard?.writeText) {
         void navigator.clipboard
           .writeText(cmd.text)
-          .then(() => ui.showToast(`已复制${cmd.label}`))
+          .then(() => {
+            ui.showToast(`已复制${cmd.label}`);
+            if (copyClearTimer) {
+              clearTimeout(copyClearTimer);
+              copyClearTimer = null;
+            }
+            if (cmd.clearSeconds && cmd.clearSeconds > 0) {
+              copyClearTimer = setTimeout(() => {
+                copyClearTimer = null;
+                void navigator.clipboard?.writeText('').catch(() => {});
+              }, cmd.clearSeconds * 1000);
+            }
+          })
           .catch(() => ui.showToast('复制失败，请手动在弹窗中生成'));
       }
+      return;
+    }
+
+    if (cmd.type === 'BG_CMD_CLEAR_CLIPBOARD') {
+      if (copyClearTimer) {
+        clearTimeout(copyClearTimer);
+        copyClearTimer = null;
+      }
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText('')
+          .then(() => sendResponse?.({ cleared: true }))
+          .catch(() => sendResponse?.({ cleared: false }));
+        return true;
+      }
+      sendResponse?.({ cleared: false });
       return;
     }
 

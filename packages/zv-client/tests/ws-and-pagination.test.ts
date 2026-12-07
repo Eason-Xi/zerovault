@@ -241,6 +241,7 @@ describe('SyncEngine WebSocket 首帧认证、防重连风暴与 has_more 分页
 
       const api = new ApiClient({
         serverUrl: 'http://mock-server',
+        allowInsecureHttp: true,
         getAuthTokens: () => ({
           accessToken: 'access-1',
           accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),
@@ -450,7 +451,7 @@ describe('SyncEngine WebSocket 首帧认证、防重连风暴与 has_more 分页
     // 2. 4029 RATE_LIMITED 强制遵守 wsRateLimitMinRetryMs 长退避
     {
       const { crypto, storage, vaultKeyB64 } = await createSeededSyncEnv();
-      const api = new ApiClient({ serverUrl: 'http://mock-server' });
+      const api = new ApiClient({ serverUrl: 'http://mock-server', allowInsecureHttp: true });
       const sockets: MockWebSocket[] = [];
       const engine = new SyncEngine({
         api,
@@ -483,7 +484,7 @@ describe('SyncEngine WebSocket 首帧认证、防重连风暴与 has_more 分页
     // 3. 普通断连超过 wsMaxReconnectAttempts 后停止重连，且首帧认证超时会主动 close(4008)
     {
       const { crypto, storage, vaultKeyB64 } = await createSeededSyncEnv();
-      const api = new ApiClient({ serverUrl: 'http://mock-server' });
+      const api = new ApiClient({ serverUrl: 'http://mock-server', allowInsecureHttp: true });
       const sockets: MockWebSocket[] = [];
       const engine = new SyncEngine({
         api,
@@ -585,6 +586,7 @@ describe('SyncEngine WebSocket 首帧认证、防重连风暴与 has_more 分页
       let rev = 0;
       const api = new ApiClient({
         serverUrl: 'http://mock-server',
+        allowInsecureHttp: true,
         getAuthTokens: () => ({
           accessToken: 'access-1',
           accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),
@@ -627,6 +629,7 @@ describe('SyncEngine WebSocket 首帧认证、防重连风暴与 has_more 分页
       const { crypto, storage, vaultKeyB64 } = await createSeededSyncEnv();
       const api = new ApiClient({
         serverUrl: 'http://mock-server',
+        allowInsecureHttp: true,
         getAuthTokens: () => ({
           accessToken: 'access-1',
           accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),

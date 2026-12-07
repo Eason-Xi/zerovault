@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::Path;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
@@ -7,6 +8,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::{DesktopError, DesktopResult};
 
@@ -85,28 +88,75 @@ pub fn desktop_open_external_url(app: AppHandle, url: String) -> DesktopResult<(
     Ok(())
 }
 
-fn write_text_file_secure(path: &PathBuf, content: &str) -> DesktopResult<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| DesktopError::platform("FILE_WRITE_FAILED", format!("写入导出文件失败: {e}")))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| DesktopError::platform("FILE_WRITE_FAILED", format!("写入导出内容失败: {e}")))?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+fn write_text_file_secure(path: &Path, content: &str) -> DesktopResult<()> {
+    // 1. 拒绝符号链接覆盖攻击（symlink_metadata 不跟随符号链接）
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DesktopError::platform(
+                    "UNSAFE_SYMLINK",
+                    "安全策略拒绝向符号链接路径写入导出文件",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(DesktopError::platform(
+                    "INVALID_FILE_PATH",
+                    "保存目标不能是目录",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(DesktopError::platform(
+                "FILE_WRITE_FAILED",
+                format!("检查目标文件状态失败: {e}"),
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let tmp_name = format!(".zv-desktop-tmp-{}", Uuid::new_v4());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> DesktopResult<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            DesktopError::platform("FILE_WRITE_FAILED", format!("创建安全临时文件失败: {e}"))
+        })?;
+        file.write_all(content.as_bytes()).map_err(|e| {
+            DesktopError::platform("FILE_WRITE_FAILED", format!("写入导出内容失败: {e}"))
+        })?;
+        file.sync_all().map_err(|e| {
+            DesktopError::platform("FILE_WRITE_FAILED", format!("刷新导出文件磁盘缓冲失败: {e}"))
+        })?;
+        drop(file);
+
+        fs::rename(&tmp_path, path).map_err(|e| {
+            DesktopError::platform("FILE_WRITE_FAILED", format!("原子替换导出文件失败: {e}"))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, content.as_bytes())
-            .map_err(|e| DesktopError::platform("FILE_WRITE_FAILED", format!("写入导出文件失败: {e}")))
-    }
+    write_res
 }
 
 #[tauri::command]
@@ -115,6 +165,7 @@ pub async fn desktop_save_text_file(
     filename: String,
     content: String,
 ) -> DesktopResult<bool> {
+    let content = Zeroizing::new(content);
     let clean_name = filename.trim();
     let default_name = if clean_name.is_empty() {
         "zerovault-export.txt".to_string()
@@ -202,6 +253,12 @@ pub async fn desktop_pick_text_file(
     tokio::task::spawn_blocking(move || -> DesktopResult<Option<PickedTextFile>> {
         let meta = fs::metadata(&path)
             .map_err(|e| DesktopError::platform("FILE_READ_FAILED", format!("读取文件元信息失败: {e}")))?;
+        if !meta.is_file() {
+            return Err(DesktopError::platform(
+                "INVALID_FILE_PATH",
+                "仅支持导入常规文本文件",
+            ));
+        }
         if meta.len() > MAX_IMPORT_FILE_BYTES {
             return Err(DesktopError::platform(
                 "FILE_TOO_LARGE",
@@ -243,5 +300,33 @@ mod tests {
         assert!(validate_external_http_url("file:///etc/passwd").is_err());
         assert!(validate_external_http_url("data:text/html,hi").is_err());
         assert!(validate_external_http_url("   ").is_err());
+    }
+
+    #[test]
+    fn secure_file_write_is_atomic_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("zv-desktop-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("export.zvbak");
+
+        write_text_file_secure(&target, "{\"secret\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"secret\":1}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, "keep-safe").unwrap();
+            let link = dir.join("link.zvbak");
+            symlink(&victim, &link).unwrap();
+
+            let err = write_text_file_secure(&link, "overwritten").unwrap_err();
+            assert_eq!(err.code, "UNSAFE_SYMLINK");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-safe");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

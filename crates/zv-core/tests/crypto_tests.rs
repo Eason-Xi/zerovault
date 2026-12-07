@@ -238,4 +238,48 @@ fn audit_fixes_kdf_upper_bounds_email_validation_and_redacted_debug() {
     let mat_dbg = format!("{mat:?}");
     assert!(mat_dbg.contains("[REDACTED]"));
     assert!(!mat_dbg.contains(&mat.auth_verifier));
+
+    // NEW-05: 独立轮换恢复码 & 恢复同时轮换恢复码
+    let rot_rec = zv_core::crypto::rotate_recovery_key(
+        reg.bundle.user_id,
+        &reg.vault_key,
+        mat.auth_verifier.clone(),
+    )
+    .unwrap();
+    assert_ne!(rot_rec.recovery_key_formatted, reg.recovery_key_formatted);
+    assert_ne!(
+        rot_rec.payload.new_recovery_auth_verifier,
+        reg.bundle.recovery_auth_verifier
+    );
+    let rot_dbg = format!("{rot_rec:?}");
+    assert!(rot_dbg.contains("[REDACTED]"));
+    assert!(!rot_dbg.contains(&rot_rec.recovery_key_formatted));
+
+    let (new_rec_auth, new_rec_wrap) =
+        zv_core::crypto::derive_recovery_material(&rot_rec.recovery_key_formatted).unwrap();
+    assert_eq!(
+        new_rec_auth.to_base64url(),
+        rot_rec.payload.new_recovery_auth_verifier
+    );
+    let unwrapped_by_new = unwrap_vault_key_with_recovery(
+        reg.bundle.user_id,
+        &new_rec_wrap,
+        &rot_rec.payload.new_recovery_wrapped_vault_key,
+    )
+    .unwrap();
+    assert_eq!(unwrapped_by_new.as_bytes(), reg.vault_key.as_bytes());
+
+    let (reset_and_rot, vk_after, fresh_rk) = zv_core::crypto::recover_and_rotate_recovery_key(
+        reg.bundle.user_id,
+        &rot_rec.recovery_key_formatted,
+        &rot_rec.payload.new_recovery_wrapped_vault_key,
+        "Master#PassAfterRotate",
+        kdf,
+        KdfPolicy::TestFast,
+    )
+    .unwrap();
+    assert_eq!(vk_after.as_bytes(), reg.vault_key.as_bytes());
+    assert_ne!(fresh_rk, rot_rec.recovery_key_formatted);
+    assert!(reset_and_rot.new_recovery_auth_verifier.is_some());
+    assert!(reset_and_rot.new_recovery_wrapped_vault_key.is_some());
 }

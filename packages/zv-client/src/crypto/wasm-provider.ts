@@ -13,6 +13,7 @@ import type {
   PasswordRotationPayload,
   PrepareRecoveryCompleteResult,
   PrepareRegisterResult,
+  PrepareRotateRecoveryResult,
   RecoveryKeyMaterial,
   TotpCode,
   TotpConfig,
@@ -42,6 +43,7 @@ export interface WasmModuleBindings {
   prepare_rotate_password: (reqJson: string) => string;
   derive_recovery_keys: (reqJson: string) => string;
   prepare_recovery_complete: (reqJson: string) => string;
+  prepare_rotate_recovery?: (reqJson: string) => string;
   encrypt_record: (reqJson: string) => string;
   decrypt_record: (reqJson: string) => string;
   totp_generate: (reqJson: string) => string;
@@ -255,6 +257,7 @@ export class WasmCryptoProvider implements CryptoProvider {
     recoveryWrappedVaultKey: CipherEnvelope;
     newMasterPassword: string;
     newKdf?: KdfParams;
+    rotateRecoveryKey?: boolean;
   }): Promise<PrepareRecoveryCompleteResult> {
     return this.callJson(this.bindings.prepare_recovery_complete, {
       user_id: params.userId,
@@ -262,6 +265,26 @@ export class WasmCryptoProvider implements CryptoProvider {
       recovery_wrapped_vault_key: params.recoveryWrappedVaultKey,
       new_master_password: params.newMasterPassword,
       ...(params.newKdf ? { new_kdf: params.newKdf } : {}),
+      ...(params.rotateRecoveryKey !== undefined
+        ? { rotate_recovery_key: Boolean(params.rotateRecoveryKey) }
+        : {}),
+    });
+  }
+
+  prepareRotateRecovery(params: {
+    userId: string;
+    vaultKeyB64: string;
+    authVerifier: string;
+  }): Promise<PrepareRotateRecoveryResult> {
+    if (typeof this.bindings.prepare_rotate_recovery !== 'function') {
+      return Promise.reject(
+        new ZvCryptoError('UNSUPPORTED_OPERATION', '当前 WASM 模块未导出 prepare_rotate_recovery'),
+      );
+    }
+    return this.callJson(this.bindings.prepare_rotate_recovery, {
+      user_id: params.userId,
+      vault_key_b64: params.vaultKeyB64,
+      auth_verifier: params.authVerifier,
     });
   }
 

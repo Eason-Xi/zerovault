@@ -93,10 +93,22 @@ export interface RecoverCompleteRequest {
   new_kdf_salt: string;
   new_auth_verifier: string;
   new_master_wrapped_vault_key: CipherEnvelope;
+  new_recovery_auth_verifier?: string | null;
+  new_recovery_wrapped_vault_key?: CipherEnvelope | null;
 }
 
 export interface RecoverCompleteResponse {
   recovered: boolean;
+}
+
+export interface RotateRecoveryRequest {
+  auth_verifier: string;
+  new_recovery_auth_verifier: string;
+  new_recovery_wrapped_vault_key: CipherEnvelope;
+}
+
+export interface RotateRecoveryResponse {
+  rotated: boolean;
 }
 
 export interface PullSyncResponse {

@@ -70,6 +70,9 @@ pub struct RegisterArgs {
     pub email: String,
     #[arg(long)]
     pub server: Option<String>,
+    /// 可选：注册邀请码（亦可通过环境变量 ZV_REGISTRATION_CODE 提供）
+    #[arg(long, env = "ZV_REGISTRATION_CODE")]
+    pub registration_code: Option<String>,
     #[arg(long)]
     pub password: Option<String>,
     #[arg(long)]
@@ -362,6 +365,9 @@ pub enum EnvSubcommand {
 pub struct EnvRunArgs {
     #[arg(long)]
     pub item: String,
+    /// 可选白名单：仅允许向子进程注入指定的逗号分隔环境变量名（如 --only API_TOKEN,API_REGION）
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
     #[arg(long)]
     pub password: Option<String>,
     #[arg(last = true, required = true)]
@@ -382,6 +388,9 @@ pub struct RecoverArgs {
     pub new_password: Option<String>,
     #[arg(long)]
     pub new_password_stdin: bool,
+    /// 重置密码的同时轮换生成新恢复码并使旧恢复码立即作废
+    #[arg(long)]
+    pub rotate_recovery_key: bool,
     #[arg(long)]
     pub server: Option<String>,
     #[arg(long)]

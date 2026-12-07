@@ -92,6 +92,8 @@ export const API_ERROR_MESSAGES_ZH: Record<string, string> = {
   SERVER_BUSY: '服务端认证并发繁忙',
   SYNC_PAGINATION_LIMIT: '单次增量同步分页次数超过安全上限，已中止拉取',
   SYNC_PAGINATION_STALLED: '同步分页游标异常未推进，已中止拉取',
+  INSECURE_HTTP_FORBIDDEN: '安全策略禁止通过明文 HTTP 连接远程服务器，请使用 HTTPS 地址',
+  INVALID_SERVER_URL: '服务端地址格式或协议不合法',
 };
 
 const FORCE_ZH_OVERRIDE_CODES = new Set<string>([

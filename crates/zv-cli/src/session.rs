@@ -91,8 +91,16 @@ pub fn load_vault_key_from_session(
     }
 
     let path = session_file_path(data_dir);
-    if !path.exists() {
-        return Ok(None);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "安全拒绝：检测到本地会话文件 {} 为符号链接",
+            path.display()
+        ));
     }
 
     let file_bytes = fs::read(&path)?;
@@ -145,17 +153,26 @@ pub fn load_vault_key_from_session(
     Ok(Some(VaultKey::from_slice(&plaintext)?))
 }
 
-/// 覆写清零并删除 `session.enc`
+/// 覆写清零并删除 `session.enc`（严格拒绝跟随符号链接覆写目标文件）
 pub fn clear_session(data_dir: &Path) -> Result<()> {
     let path = session_file_path(data_dir);
-    if path.exists() {
-        let len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(128);
-        if let Ok(mut file) = OpenOptions::new().write(true).open(&path) {
-            let zeros = vec![0u8; len.max(128)];
-            let _ = file.write_all(&zeros);
-            let _ = file.sync_all();
-        }
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    if meta.file_type().is_symlink() {
         fs::remove_file(&path)?;
+        return Ok(());
     }
+
+    let len = (meta.len() as usize).clamp(128, 64 * 1024);
+    if let Ok(mut file) = OpenOptions::new().write(true).open(&path) {
+        let zeros = vec![0u8; len];
+        let _ = file.write_all(&zeros);
+        let _ = file.sync_all();
+    }
+    fs::remove_file(&path)?;
     Ok(())
 }

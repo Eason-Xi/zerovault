@@ -88,6 +88,7 @@ export interface SyncEngineOptions {
 }
 
 const MAX_PUSH_BATCH = 500;
+const MAX_PUSH_BATCH_BYTES = 2 * 1024 * 1024;
 const DEFAULT_PULL_PAGE_LIMIT = 500;
 const DEFAULT_MAX_PULL_PAGES = 200;
 const DEFAULT_WS_AUTH_TIMEOUT_MS = 8_000;
@@ -266,10 +267,26 @@ export class SyncEngine {
             break;
           }
 
-          // 1. 推送本地离线变更队列（分批 <= 500）
+          // 1. 推送本地离线变更队列（同时限制单批条数 <= 500 与序列化体积 <= 2 MiB，避免触碰服务端 4 MiB Body 上限）
           const allOps = await this.storage.listPendingOps();
-          for (let i = 0; i < allOps.length; i += MAX_PUSH_BATCH) {
-            const batchOps = allOps.slice(i, i + MAX_PUSH_BATCH);
+          let offset = 0;
+          while (offset < allOps.length) {
+            const batchOps: PendingOp[] = [];
+            let estimatedBytes = 16;
+            while (offset < allOps.length && batchOps.length < MAX_PUSH_BATCH) {
+              const candidate = allOps[offset]!;
+              const itemBytes =
+                160 +
+                candidate.envelope.ct.length +
+                candidate.envelope.nonce.length +
+                candidate.envelope.alg.length;
+              if (batchOps.length > 0 && estimatedBytes + itemBytes > MAX_PUSH_BATCH_BYTES) {
+                break;
+              }
+              batchOps.push(candidate);
+              estimatedBytes += itemBytes;
+              offset += 1;
+            }
             const changes: SyncPushChange[] = batchOps.map((op) => ({
               id: op.id,
               record_scope: op.recordScope,

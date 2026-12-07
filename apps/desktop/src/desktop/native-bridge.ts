@@ -137,6 +137,10 @@ export function getKeychainSecret(account: string): Promise<string | null> {
   return invokeDesktop<string | null>('keychain_get_secret', { account });
 }
 
+export function hasKeychainSecret(account: string): Promise<boolean> {
+  return invokeDesktop<boolean>('keychain_has_secret', { account });
+}
+
 export function deleteKeychainSecret(account: string): Promise<void> {
   return invokeDesktop<void>('keychain_delete_secret', { account });
 }

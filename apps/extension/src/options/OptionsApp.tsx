@@ -206,12 +206,23 @@ export function OptionsApp() {
             placeholder="http://127.0.0.1:8080"
             value={serverUrl}
             onChange={(e) => setServerUrl(e.target.value)}
+            disabled={busy || Boolean(state.account)}
             required
           />
-          <button type="submit" className="zv-btn zv-btn-primary" disabled={busy}>
+          <button
+            type="submit"
+            className="zv-btn zv-btn-primary"
+            disabled={busy || Boolean(state.account)}
+          >
             保存并测试连通
           </button>
         </form>
+
+        {state.account ? (
+          <div style={{ fontSize: 12, color: 'var(--zv-text-muted)' }}>
+            已登录账户时服务端地址已锁定；如需切换服务器，请先退出当前账户。
+          </div>
+        ) : null}
 
         {healthStatus ? (
           <div style={{ fontSize: 12.5, color: 'var(--zv-success)' }}>{healthStatus}</div>

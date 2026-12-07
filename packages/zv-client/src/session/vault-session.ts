@@ -1,4 +1,4 @@
-import { ApiClient, type FetchLike } from '../api/client.js';
+import { ApiClient, type FetchLike, validateServerUrl } from '../api/client.js';
 import type { CryptoProvider } from '../crypto/provider.js';
 import { formatErrorMessage, ZvApiError } from '../errors.js';
 import type { StorageProvider } from '../storage/provider.js';
@@ -81,6 +81,7 @@ export interface RecoverAccountInput {
   recoveryKey: string;
   newMasterPassword: string;
   newKdf?: KdfParams;
+  rotateRecoveryKey?: boolean;
 }
 
 export interface CreateItemInput {
@@ -110,6 +111,7 @@ export interface VaultSessionOptions {
   storage: StorageProvider;
   defaultServerUrl?: string;
   fetchFn?: FetchLike;
+  allowInsecureHttp?: boolean;
   clipboardWriter?: ClipboardWriter;
   webSocketFactory?: ConstructorParameters<typeof SyncEngine>[0]['webSocketFactory'];
 }
@@ -154,6 +156,7 @@ export class VaultSession {
     this.api = new ApiClient({
       serverUrl: this.defaultServerUrl,
       fetchFn: options.fetchFn,
+      allowInsecureHttp: options.allowInsecureHttp,
       getAuthTokens: () =>
         this.account
           ? {
@@ -298,7 +301,12 @@ export class VaultSession {
   }
 
   async setServerUrl(url: string): Promise<void> {
-    const clean = url.trim().replace(/\/+$/, '');
+    const clean = validateServerUrl(url, {
+      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+    });
+    if (this.account && clean !== this.account.serverUrl) {
+      throw new Error('请先退出当前账户后再修改服务端地址');
+    }
     this.serverUrl = clean;
     this.api.setServerUrl(clean);
     await this.storage.setServerUrl(clean);
@@ -547,10 +555,20 @@ export class VaultSession {
   }
 
   /**
-   * 使用恢复码重置主密码（保留原 VaultKey 与恢复码，服务端撤销所有旧设备）
+   * 使用恢复码重置主密码（可选同步轮换恢复码，服务端撤销所有旧设备）
    */
-  async recoverWithRecoveryKey(input: RecoverAccountInput): Promise<void> {
-    await this.setServerUrl(input.serverUrl);
+  async recoverWithRecoveryKey(
+    input: RecoverAccountInput,
+  ): Promise<{ newRecoveryKeyFormatted?: string }> {
+    const targetUrl = validateServerUrl(input.serverUrl, {
+      allowInsecureHttp: this.api.isInsecureHttpAllowed(),
+    });
+    if (!this.account || targetUrl === this.account.serverUrl) {
+      await this.setServerUrl(targetUrl);
+    } else {
+      throw new Error('请先退出当前账户后再恢复其他服务器上的账户');
+    }
+
     const email = canonicalizeEmail(input.email);
     const recKeys = await this.crypto.deriveRecoveryKeys({
       recoveryKey: input.recoveryKey,
@@ -567,6 +585,7 @@ export class VaultSession {
       recoveryWrappedVaultKey: challenge.recovery_wrapped_vault_key,
       newMasterPassword: input.newMasterPassword,
       newKdf: input.newKdf,
+      rotateRecoveryKey: input.rotateRecoveryKey,
     });
 
     await this.api.recoverComplete({
@@ -578,6 +597,40 @@ export class VaultSession {
     if (this.account && this.account.userId === challenge.user_id) {
       await this.forceSignOut('主密码已通过恢复码重置，请使用新主密码重新登录。');
     }
+
+    return {
+      ...(complete.new_recovery_key_formatted
+        ? { newRecoveryKeyFormatted: complete.new_recovery_key_formatted }
+        : {}),
+    };
+  }
+
+  /**
+   * 已解锁状态下重新生成并轮换恢复码（旧恢复码立即作废，无需更改主密码）
+   */
+  async rotateRecoveryKey(params: {
+    masterPassword: string;
+  }): Promise<{ recoveryKeyFormatted: string }> {
+    const account = this.requireUnlockedAccount();
+    const vaultKeyB64 = this.requireVaultKeyB64();
+    if (typeof this.crypto.prepareRotateRecovery !== 'function') {
+      throw new Error('当前密码学提供器不支持恢复码轮换');
+    }
+
+    const mat = await this.crypto.deriveLoginKeys({
+      masterPassword: params.masterPassword,
+      kdfSalt: account.kdfSalt,
+      kdf: account.kdf,
+    });
+
+    const prepared = await this.crypto.prepareRotateRecovery({
+      userId: account.userId,
+      vaultKeyB64,
+      authVerifier: mat.auth_verifier,
+    });
+
+    await this.api.rotateRecovery(prepared.payload);
+    return { recoveryKeyFormatted: prepared.recovery_key_formatted };
   }
 
   // ==================== 密码库条目 & 文件夹 CRUD ====================

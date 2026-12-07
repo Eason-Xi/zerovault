@@ -17,6 +17,20 @@ const cryptoProvider = new WasmCryptoProvider({
 
 const engine = new ExtensionVaultEngine({
   crypto: cryptoProvider,
+  onClearClipboard: async () => {
+    try {
+      const [active] = await chrome.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      });
+      if (active?.id) {
+        return await sendCommandToTab(active.id, { type: 'BG_CMD_CLEAR_CLIPBOARD' });
+      }
+    } catch {
+      // 忽略无可用标签页错误
+    }
+    return false;
+  },
   onStateChanged: async () => {
     await updateBadgeForTab(engine);
     try {

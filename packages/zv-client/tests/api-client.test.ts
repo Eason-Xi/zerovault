@@ -4,6 +4,7 @@ import {
   type AuthTokenState,
   type FetchLike,
   formatErrorMessage,
+  validateServerUrl,
   ZvApiError,
 } from '../src/index.js';
 
@@ -307,6 +308,22 @@ describe('ApiClient WS URL、分页参数与统一 JSON 错误中文格式化', 
       expect(apiErr.code).toBe(c.code);
       const formatted = formatErrorMessage(apiErr);
       expect(formatted).toContain(c.expectedContains);
+    }
+  });
+
+  test('NEW-03: 默认强制拒绝非回环明文 HTTP 远程地址，放行本地回环与 HTTPS', () => {
+    expect(validateServerUrl('https://vault.example.com/')).toBe('https://vault.example.com');
+    expect(validateServerUrl('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080');
+    expect(validateServerUrl('http://localhost:5173/')).toBe('http://localhost:5173');
+    expect(validateServerUrl('http://[::1]:8080/')).toBe('http://[::1]:8080');
+
+    expect(() => validateServerUrl('http://vault.example.com:8080')).toThrow(ZvApiError);
+    try {
+      new ApiClient({ serverUrl: 'http://vault.example.com' });
+      throw new Error('should have thrown');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ZvApiError);
+      expect((err as ZvApiError).code).toBe('INSECURE_HTTP_FORBIDDEN');
     }
   });
 });

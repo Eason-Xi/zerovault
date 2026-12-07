@@ -6,7 +6,10 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Duration, Utc};
+use ipnet::Ipv6Net;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zv_core::crypto::{canonicalize_email, decode_salt_b64, CipherEnvelope, KdfParams};
 
@@ -18,7 +21,32 @@ use crate::extractors::ApiJson;
 use crate::state::AppState;
 use crate::storage::{validate_wrapped_key_envelope, DeviceRecord, RefreshOutcome, UserRecord};
 
-/// 安全提取客户端 IP 地址（仅当直连来源命中 ZV_TRUSTED_PROXIES 时解析 X-Forwarded-For）
+/// 对两段任意长度秘密执行基于 SHA-256 摘要的长度无关常量时间比对
+fn constant_time_secret_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let h_exp = Sha256::digest(expected);
+    let h_pro = Sha256::digest(provided);
+    bool::from(h_exp.as_slice().ct_eq(h_pro.as_slice()))
+}
+
+/// 将客户端 IP 转换为限流键标识：IPv6 非回环地址统一聚合至 `/64` 子网前缀，防止单子网海量地址池绕过限流
+pub fn normalize_rate_limit_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                v6.to_string()
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                Ipv6Net::new(v6, 64)
+                    .map(|net| net.trunc().to_string())
+                    .unwrap_or_else(|_| v6.to_string())
+            }
+        }
+    }
+}
+
+/// 安全提取客户端 IP 限流标识（仅当直连来源命中 ZV_TRUSTED_PROXIES 且通过可选 ZV_PROXY_SECRET 鉴权时解析 X-Forwarded-For）
 pub struct ClientIp(pub String);
 
 impl FromRequestParts<AppState> for ClientIp {
@@ -43,7 +71,16 @@ impl FromRequestParts<AppState> for ClientIp {
             .iter()
             .any(|net| net.contains(&peer));
 
-        if is_trusted_proxy {
+        let proxy_secret_ok = match &state.config.proxy_secret {
+            Some(secret) => parts
+                .headers
+                .get("x-zv-proxy-secret")
+                .and_then(|v| v.as_bytes().into())
+                .is_some_and(|provided: &[u8]| constant_time_secret_eq(secret, provided)),
+            None => true,
+        };
+
+        if is_trusted_proxy && proxy_secret_ok {
             if let Some(xff) = parts
                 .headers
                 .get("x-forwarded-for")
@@ -57,14 +94,14 @@ impl FromRequestParts<AppState> for ClientIp {
                             .iter()
                             .any(|net| net.contains(&ip))
                         {
-                            return Ok(Self(ip.to_string()));
+                            return Ok(Self(normalize_rate_limit_ip(ip)));
                         }
                     }
                 }
             }
         }
 
-        Ok(Self(peer.to_string()))
+        Ok(Self(normalize_rate_limit_ip(peer)))
     }
 }
 
@@ -162,9 +199,8 @@ pub async fn register(
     state.rate_limiter.check_auth("register", &ip, Some(&email))?;
 
     if let Some(expected) = &state.config.registration_code {
-        use subtle::ConstantTimeEq;
         let provided = req.registration_code.as_deref().unwrap_or_default();
-        if !bool::from(expected.as_slice().ct_eq(provided.as_bytes())) {
+        if provided.is_empty() || !constant_time_secret_eq(expected, provided.as_bytes()) {
             return Err(ApiError::forbidden(
                 "INVALID_REGISTRATION_CODE",
                 "注册邀请码缺失或无效",
@@ -557,14 +593,20 @@ pub struct RecoverCompleteRequest {
     pub new_kdf_salt: String,
     pub new_auth_verifier: String,
     pub new_master_wrapped_vault_key: CipherEnvelope,
+    #[serde(default)]
+    pub new_recovery_auth_verifier: Option<String>,
+    #[serde(default)]
+    pub new_recovery_wrapped_vault_key: Option<CipherEnvelope>,
 }
 
 #[derive(Serialize)]
 pub struct RecoverCompleteResponse {
     pub recovered: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_rotated: bool,
 }
 
-/// 恢复流程第二步：前置所有格式校验防枚举，原子重置主密码并撤销全部设备及活跃 WebSocket
+/// 恢复流程第二步：前置所有格式校验防枚举，原子重置主密码（可选同步轮换恢复码）并撤销全部设备及活跃 WebSocket
 pub async fn recover_complete(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -579,6 +621,33 @@ pub async fn recover_complete(
             "新主密码认证凭证不能与恢复码认证凭证相同",
         ));
     }
+
+    let rotating_recovery = match (
+        &req.new_recovery_auth_verifier,
+        &req.new_recovery_wrapped_vault_key,
+    ) {
+        (Some(new_rec_ver), Some(new_rec_wrap)) => {
+            let _ = ServerVerifier::decode_verifier_bytes(new_rec_ver)?;
+            if new_rec_ver.trim() == req.new_auth_verifier.trim()
+                || new_rec_ver.trim() == req.recovery_auth_verifier.trim()
+            {
+                return Err(ApiError::bad_request(
+                    "INVALID_VERIFIER",
+                    "新恢复码认证凭证不能与主密码凭证或旧恢复码凭证相同",
+                ));
+            }
+            validate_wrapped_key_envelope(new_rec_wrap)?;
+            Some((new_rec_ver.clone(), new_rec_wrap.clone()))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "INVALID_VERIFIER",
+                "轮换恢复码时必须同时提供 new_recovery_auth_verifier 与 new_recovery_wrapped_vault_key",
+            ));
+        }
+    };
+
     req.new_kdf
         .validate(state.config.kdf_policy)
         .map_err(|e| ApiError::bad_request("INVALID_KDF_PARAMS", e.to_string()))?;
@@ -616,6 +685,14 @@ pub async fn recover_complete(
     }
 
     let new_auth_hash = state.verifier.hash_verifier(&req.new_auth_verifier).await?;
+    let new_recovery = if let Some((new_rec_ver, new_rec_wrap)) = rotating_recovery {
+        let new_rec_hash = state.verifier.hash_verifier(&new_rec_ver).await?;
+        Some((new_rec_hash, new_rec_wrap))
+    } else {
+        None
+    };
+    let recovery_rotated = new_recovery.is_some();
+
     state
         .storage
         .recover_password_atomic(
@@ -624,11 +701,98 @@ pub async fn recover_complete(
             req.new_kdf_salt,
             new_auth_hash,
             req.new_master_wrapped_vault_key,
+            new_recovery,
             Utc::now(),
         )
         .await?;
 
     state.ws_hub.disconnect_user(user.id);
 
-    Ok(Json(RecoverCompleteResponse { recovered: true }))
+    Ok(Json(RecoverCompleteResponse {
+        recovered: true,
+        recovery_rotated,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct RotateRecoveryRequest {
+    pub auth_verifier: String,
+    pub new_recovery_auth_verifier: String,
+    pub new_recovery_wrapped_vault_key: CipherEnvelope,
+}
+
+#[derive(Serialize)]
+pub struct RotateRecoveryResponse {
+    pub recovery_rotated: bool,
+}
+
+/// 已登录状态下轮换恢复码：验证当前主密码凭证并原子替换恢复凭证，使泄露的旧恢复码立即失效
+pub async fn rotate_recovery(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<RotateRecoveryRequest>,
+) -> Result<Json<RotateRecoveryResponse>, ApiError> {
+    state
+        .rate_limiter
+        .check_auth("rotate_recovery", &ip, Some(&auth.user_id.to_string()))?;
+
+    let _ = ServerVerifier::decode_verifier_bytes(&req.auth_verifier)?;
+    let _ = ServerVerifier::decode_verifier_bytes(&req.new_recovery_auth_verifier)?;
+    if req.auth_verifier.trim() == req.new_recovery_auth_verifier.trim() {
+        return Err(ApiError::bad_request(
+            "INVALID_VERIFIER",
+            "新恢复码认证凭证不能与主密码认证凭证相同",
+        ));
+    }
+    validate_wrapped_key_envelope(&req.new_recovery_wrapped_vault_key)?;
+
+    let user = state
+        .storage
+        .find_user_by_id(auth.user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("USER_NOT_FOUND", "用户不存在"))?;
+
+    if !state
+        .verifier
+        .verify_verifier(&req.auth_verifier, &user.auth_verifier_hash)
+        .await?
+    {
+        return Err(ApiError::unauthorized(
+            "INVALID_CREDENTIALS",
+            "主密码认证凭证校验失败",
+        ));
+    }
+
+    if state
+        .verifier
+        .verify_verifier(
+            &req.new_recovery_auth_verifier,
+            &user.recovery_auth_verifier_hash,
+        )
+        .await?
+    {
+        return Err(ApiError::bad_request(
+            "INVALID_VERIFIER",
+            "新恢复码认证凭证不能与当前恢复码相同",
+        ));
+    }
+
+    let new_rec_hash = state
+        .verifier
+        .hash_verifier(&req.new_recovery_auth_verifier)
+        .await?;
+    state
+        .storage
+        .rotate_recovery_atomic(
+            auth.user_id,
+            new_rec_hash,
+            req.new_recovery_wrapped_vault_key,
+            Utc::now(),
+        )
+        .await?;
+
+    Ok(Json(RotateRecoveryResponse {
+        recovery_rotated: true,
+    }))
 }

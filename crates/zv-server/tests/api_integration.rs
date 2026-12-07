@@ -975,7 +975,7 @@ async fn audit_regressions_oracle_ws_revoke_errors_quota_pagination_and_permissi
         &reg.vault_key,
         mat.auth_verifier,
         "Master#Pass2",
-        kdf,
+        kdf.clone(),
         policy,
     )
     .unwrap();
@@ -1015,5 +1015,180 @@ async fn audit_regressions_oracle_ws_revoke_errors_quota_pagination_and_permissi
     }
     assert!(bounded.active_bucket_count() <= 16);
 
+    // NEW-01: RateLimiter 双池隔离 + 高计数/已封禁活跃桶抗随机键冲刷驱逐
+    let anti_evict = zv_server::ratelimit::RateLimiter::with_capacity(3, 16);
+    for _ in 0..3 {
+        assert!(anti_evict.check_subject_key("login:victim@example.com").is_ok());
+    }
+    assert!(anti_evict.check_subject_key("login:victim@example.com").is_err());
+
+    // 尝试用海量随机 IP 键与一次性随机账号键冲刷缓存，不得驱逐已被封禁的 victim 桶！
+    for i in 0..500 {
+        let _ = anti_evict.check_key(&format!("203.0.113.{}", i % 250));
+        let _ = anti_evict.check_subject_key(&format!("login:noise-{i}@example.com"));
+    }
+    assert!(
+        anti_evict.check_subject_key("login:victim@example.com").is_err(),
+        "已触发限流的账号桶绝不能被随机噪音请求冲刷驱逐"
+    );
+
+    // NEW-05: /api/v1/auth/rotate-recovery 原子轮换恢复码并立即作废旧恢复码
+    let mat_for_rot =
+        derive_login_material("Master#Pass1", &reg.bundle.kdf_salt, &kdf, policy).unwrap();
+    let rot_out = zv_core::crypto::rotate_recovery_key(
+        reg.bundle.user_id,
+        &reg.vault_key,
+        mat_for_rot.auth_verifier,
+    )
+    .unwrap();
+    let rot_rec_resp = client
+        .post(format!("{base}/api/v1/auth/rotate-recovery"))
+        .bearer_auth(&token2)
+        .json(&rot_out.payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_rec_resp.status(), 200);
+
+    // 旧恢复码挑战必须返回 401
+    let old_rec_try = client
+        .post(format!("{base}/api/v1/auth/recover/challenge"))
+        .json(&json!({
+            "email": "oracle@example.com",
+            "recovery_auth_verifier": reg.bundle.recovery_auth_verifier,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_rec_try.status(), 401);
+
+    // 新恢复码挑战必须返回 200 且返回新密文信封
+    let new_rec_try = client
+        .post(format!("{base}/api/v1/auth/recover/challenge"))
+        .json(&json!({
+            "email": "oracle@example.com",
+            "recovery_auth_verifier": rot_out.payload.new_recovery_auth_verifier,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_rec_try.status(), 200);
+
+    // NEW-02: ZV_CORS_ORIGINS 为空时，WebSocket 携带异源 Origin 被 403 拒绝，同源 Origin 放行；超大帧断开
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut cross_ws_req = ws_url.as_str().into_client_request().unwrap();
+    cross_ws_req
+        .headers_mut()
+        .insert("Origin", "https://evil.attacker.example".parse().unwrap());
+    let cross_ws_err = tokio_tungstenite::connect_async(cross_ws_req).await.unwrap_err();
+    assert!(
+        format!("{cross_ws_err}").contains("403"),
+        "空 CORS 下跨站 WS Origin 必须返回 403，实际: {cross_ws_err}"
+    );
+
+    let host_authority = base.trim_start_matches("http://");
+    let mut same_ws_req = ws_url.as_str().into_client_request().unwrap();
+    same_ws_req
+        .headers_mut()
+        .insert("Origin", format!("http://{host_authority}").parse().unwrap());
+    let (mut same_ws, _) = tokio_tungstenite::connect_async(same_ws_req).await.unwrap();
+    // 发送超过 8 KiB 的超大首帧，必须被服务端帧上限直接拒绝关闭
+    let huge_frame = "x".repeat(16 * 1024);
+    let _ = same_ws.send(WsMessage::Text(huge_frame)).await;
+    let huge_res = tokio::time::timeout(Duration::from_secs(2), same_ws.next())
+        .await
+        .unwrap();
+    assert!(
+        !matches!(huge_res, Some(Ok(WsMessage::Text(_)))),
+        "超过 8 KiB 的首帧必须被拒绝断开"
+    );
+
     handle.abort();
+
+    // NEW-06 & NEW-01 & NEW-02: 验证空 CORS 同源校验、ZV_PROXY_SECRET 防本机伪造 XFF、以及 IPv6 /64 子网限流聚合
+    let dir2 = TempDir::new().unwrap();
+    let db2 = dir2.path().join("proxy_sec.db");
+    let mut cfg2 = ServerConfig::for_test(db2.to_str().unwrap(), 2);
+    cfg2.cors_origins.clear();
+    cfg2.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    cfg2.proxy_secret = Some(zeroize::Zeroizing::new(
+        b"proxy-shared-secret-at-least-32-bytes-long!!".to_vec(),
+    ));
+    let state2 = AppState::with_sqlite(cfg2).await.unwrap();
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let base2 = format!("http://{addr2}");
+    let h2 = tokio::spawn(async move {
+        axum::serve(
+            listener2,
+            build_router(state2).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 验证 cors_origins 真正为空时，异源 WS Origin 被 403 拒绝，同源 Origin 放行
+    let ws2_url = format!("{}/api/v1/vault/ws", base2.replace("http://", "ws://"));
+    let mut empty_cors_cross = ws2_url.as_str().into_client_request().unwrap();
+    empty_cors_cross
+        .headers_mut()
+        .insert("Origin", "https://evil.attacker.example".parse().unwrap());
+    let empty_cors_err = tokio_tungstenite::connect_async(empty_cors_cross)
+        .await
+        .unwrap_err();
+    assert!(format!("{empty_cors_err}").contains("403"));
+
+    // 携带正确 X-ZV-Proxy-Secret 时，同一 IPv6 /64 子网下的不同主机地址共享限流配额（配额=2）
+    for host_suffix in ["::1", "::beef"] {
+        let r = client
+            .post(format!("{base2}/api/v1/auth/prelogin"))
+            .header(
+                "x-zv-proxy-secret",
+                "proxy-shared-secret-at-least-32-bytes-long!!",
+            )
+            .header("x-forwarded-for", format!("2001:db8:abcd:0012{host_suffix}"))
+            .json(&json!({ "email": format!("v6-{host_suffix}@example.com") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let third_v6 = client
+        .post(format!("{base2}/api/v1/auth/prelogin"))
+        .header(
+            "x-zv-proxy-secret",
+            "proxy-shared-secret-at-least-32-bytes-long!!",
+        )
+        .header("x-forwarded-for", "2001:db8:abcd:0012::9999")
+        .json(&json!({ "email": "v6-third@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third_v6.status(), 429, "同一 IPv6 /64 子网第 3 次请求必须触发限流");
+
+    // 不带 X-ZV-Proxy-Secret 伪造随机 XFF 时，回退为直连 127.0.0.1 限流桶（2 次后即 429，无法靠伪造 XFF 无限绕过）
+    for idx in 0..2 {
+        let r = client
+            .post(format!("{base2}/api/v1/auth/prelogin"))
+            .header("x-forwarded-for", format!("198.51.100.{}", 50 + idx))
+            .json(&json!({ "email": format!("spoof-{idx}@example.com") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let spoof_blocked = client
+        .post(format!("{base2}/api/v1/auth/prelogin"))
+        .header("x-forwarded-for", "198.51.100.99")
+        .json(&json!({ "email": "spoof-3@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoof_blocked.status(),
+        429,
+        "未携带有效 X-ZV-Proxy-Secret 时伪造 X-Forwarded-For 不得绕过限流"
+    );
+
+    h2.abort();
 }

@@ -22,6 +22,7 @@ export function AuthView({
   const [email, setEmail] = useState('');
   const [masterPassword, setMasterPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [registrationCode, setRegistrationCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [healthText, setHealthText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -82,6 +83,7 @@ export function AuthView({
           serverUrl: serverUrl.trim(),
           email: email.trim(),
           masterPassword,
+          ...(registrationCode.trim() ? { registrationCode: registrationCode.trim() } : {}),
         });
         setRecoveryModal({
           recoveryKey: res.recoveryKeyFormatted,
@@ -130,7 +132,13 @@ export function AuthView({
                 onClick={() => {
                   void navigator.clipboard
                     ?.writeText(recoveryModal.recoveryKey)
-                    .then(() => setCopiedRecovery(true));
+                    .then(() => {
+                      setCopiedRecovery(true);
+                      void sendExtensionMessage({
+                        type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR',
+                        clearSeconds: 30,
+                      }).catch(() => {});
+                    });
                 }}
               >
                 <Copy size={14} />
@@ -267,18 +275,32 @@ export function AuthView({
           </div>
 
           {mode === 'register' ? (
-            <div>
-              <label className="zv-label">确认主密码</label>
-              <input
-                className="zv-input"
-                type="password"
-                placeholder="再次输入主密码"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                autoComplete="new-password"
-                required
-              />
-            </div>
+            <>
+              <div>
+                <label className="zv-label">确认主密码</label>
+                <input
+                  className="zv-input"
+                  type="password"
+                  placeholder="再次输入主密码"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  autoComplete="new-password"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="zv-label">注册邀请码（选填）</label>
+                <input
+                  className="zv-input"
+                  type="password"
+                  placeholder="若服务端开启受邀注册请填写"
+                  value={registrationCode}
+                  onChange={(e) => setRegistrationCode(e.target.value)}
+                  autoComplete="off"
+                />
+              </div>
+            </>
           ) : null}
 
           {error ? (

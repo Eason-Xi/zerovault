@@ -34,6 +34,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/rotate-password", post(auth::rotate_password))
+        .route("/auth/rotate-recovery", post(auth::rotate_recovery))
         .route("/auth/recover/challenge", post(auth::recover_challenge))
         .route("/auth/recover/complete", post(auth::recover_complete))
         .route("/vault/sync", get(vault::pull_sync).post(vault::push_sync))

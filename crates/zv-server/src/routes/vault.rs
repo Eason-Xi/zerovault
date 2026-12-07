@@ -8,7 +8,7 @@ use axum::{
         State,
     },
     http::{
-        header::{AUTHORIZATION, ORIGIN},
+        header::{AUTHORIZATION, HOST, ORIGIN},
         HeaderMap, Uri,
     },
     response::Response,
@@ -17,7 +17,7 @@ use axum::{
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast::error::RecvError, OwnedSemaphorePermit};
 use tokio::time::MissedTickBehavior;
 use zv_core::models::{EncryptedRecord, SyncAccepted, SyncConflict, SyncPushChange};
 
@@ -32,6 +32,8 @@ use crate::ws::{WsCloseReason, WsSubscription};
 const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// WebSocket 心跳间隔（30 秒）
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// WebSocket 单消息与单帧最大允许字节数（8 KiB，防止未认证超大帧触发内存耗尽）
+const WS_MAX_FRAME_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 pub struct PullQuery {
@@ -139,8 +141,83 @@ struct WsAuthErrFrame<'a> {
     message: &'a str,
 }
 
+fn canonical_authority_with_default_port(scheme: &str, authority: &str) -> String {
+    let lower = authority.trim().to_ascii_lowercase();
+    let default_suffix = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    if !default_suffix.is_empty() && lower.ends_with(default_suffix) {
+        lower[..lower.len() - default_suffix.len()].to_string()
+    } else {
+        lower
+    }
+}
+
+fn is_same_http_origin(origin: &str, headers: &HeaderMap) -> bool {
+    let Ok(parsed_origin) = origin.parse::<Uri>() else {
+        return false;
+    };
+    let scheme = parsed_origin
+        .scheme_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        && scheme != "https"
+    {
+        return false;
+    }
+
+    let origin_auth = parsed_origin
+        .authority()
+        .map(|a| canonical_authority_with_default_port(&scheme, a.as_str()))
+        .unwrap_or_default();
+    let req_host = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| canonical_authority_with_default_port(&scheme, h))
+        .unwrap_or_default();
+
+    !origin_auth.is_empty() && origin_auth == req_host
+}
+
+fn verify_ws_origin(cors_origins: &[String], headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(origin_hdr) = headers.get(ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin_hdr
+        .to_str()
+        .map_err(|_| ApiError::forbidden("ORIGIN_NOT_ALLOWED", "WebSocket 请求 Origin 编码无效"))?
+        .trim();
+
+    if cors_origins.iter().any(|allowed| allowed == "*" || allowed == origin) {
+        return Ok(());
+    }
+
+    if is_same_http_origin(origin, headers) {
+        return Ok(());
+    }
+
+    Err(ApiError::forbidden(
+        "ORIGIN_NOT_ALLOWED",
+        if cors_origins.is_empty() {
+            "WebSocket 跨源请求被默认同源安全策略拒绝"
+        } else {
+            "WebSocket 请求 Origin 不在允许列表中"
+        },
+    ))
+}
+
 /// WebSocket 实时变更订阅端点：
 /// - 禁止通过 `?token=` 查询参数传递 JWT（直接 400 `QUERY_TOKEN_FORBIDDEN`）
+/// - 严格限制单帧/单消息 <= 8 KiB，且对未认证首帧握手施加全局并发信号量限制
 /// - 原生客户端可通过 `Authorization: Bearer <token>` 握手鉴权
 /// - 浏览器端不带 `Authorization` 头，升级后限时 5 秒发送首帧 JSON `{"type":"auth","access_token":"<jwt>"}`
 pub async fn ws_handler(
@@ -163,21 +240,7 @@ pub async fn ws_handler(
         }
     }
 
-    if !state.config.cors_origins.is_empty()
-        && !state.config.cors_origins.iter().any(|o| o == "*")
-    {
-        if let Some(origin_hdr) = headers.get(ORIGIN) {
-            let origin = origin_hdr.to_str().map_err(|_| {
-                ApiError::forbidden("ORIGIN_NOT_ALLOWED", "WebSocket 请求 Origin 编码无效")
-            })?;
-            if !state.config.cors_origins.iter().any(|allowed| allowed == origin) {
-                return Err(ApiError::forbidden(
-                    "ORIGIN_NOT_ALLOWED",
-                    "WebSocket 请求 Origin 不在允许列表中",
-                ));
-            }
-        }
-    }
+    verify_ws_origin(&state.config.cors_origins, &headers)?;
 
     if let Some(auth_val) = headers.get(AUTHORIZATION) {
         let auth_str = auth_val.to_str().map_err(|_| {
@@ -191,17 +254,29 @@ pub async fn ws_handler(
             })?;
 
         let auth = authenticate_token(&state, token).await?;
-        let ws = ws.map_err(|_| {
-            ApiError::bad_request("REQUEST_ERROR", "请求必须携带有效 WebSocket 升级头")
-        })?;
+        let ws = ws
+            .map_err(|_| {
+                ApiError::bad_request("REQUEST_ERROR", "请求必须携带有效 WebSocket 升级头")
+            })?
+            .max_message_size(WS_MAX_FRAME_BYTES)
+            .max_frame_size(WS_MAX_FRAME_BYTES);
         let sub = state.ws_hub.register(auth.user_id, auth.device_id)?;
         return Ok(ws.on_upgrade(move |socket| run_authenticated_ws(socket, auth, sub)));
     }
 
-    let ws = ws.map_err(|_| {
-        ApiError::bad_request("REQUEST_ERROR", "请求必须携带有效 WebSocket 升级头")
-    })?;
-    Ok(ws.on_upgrade(move |socket| handle_first_frame_auth_ws(socket, state)))
+    let handshake_permit = state
+        .ws_handshake_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::too_many_requests(3, "未认证 WebSocket 并发握手队列繁忙，请稍后重试")
+        })?;
+
+    let ws = ws
+        .map_err(|_| ApiError::bad_request("REQUEST_ERROR", "请求必须携带有效 WebSocket 升级头"))?
+        .max_message_size(WS_MAX_FRAME_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES);
+    Ok(ws.on_upgrade(move |socket| handle_first_frame_auth_ws(socket, state, handshake_permit)))
 }
 
 async fn send_close_with_reason(
@@ -234,7 +309,11 @@ async fn send_auth_error_and_close(
     send_close_with_reason(sender, close_code, err_code).await;
 }
 
-async fn handle_first_frame_auth_ws(socket: WebSocket, state: AppState) {
+async fn handle_first_frame_auth_ws(
+    socket: WebSocket,
+    state: AppState,
+    handshake_permit: OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
 
     let first_frame = tokio::time::timeout(WS_AUTH_TIMEOUT, async {
@@ -257,7 +336,9 @@ async fn handle_first_frame_auth_ws(socket: WebSocket, state: AppState) {
     let raw_text = match first_frame {
         Ok(Ok(txt)) => txt,
         Ok(Err((code, msg))) => {
-            if code != "CLIENT_CLOSED" {
+            if code == "WS_READ_ERROR" {
+                let _ = sender.close().await;
+            } else if code != "CLIENT_CLOSED" {
                 send_auth_error_and_close(&mut sender, 4001, code, msg).await;
             }
             return;
@@ -311,6 +392,8 @@ async fn handle_first_frame_auth_ws(socket: WebSocket, state: AppState) {
             return;
         }
     };
+    // 首帧认证与连接配额校验完成，立即释放未认证握手许可供后续新连接使用
+    drop(handshake_permit);
 
     if let Ok(ok_json) = serde_json::to_string(&WsAuthOkFrame {
         frame_type: "auth_ok",

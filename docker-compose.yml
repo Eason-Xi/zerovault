@@ -25,8 +25,9 @@ services:
       # 逗号分隔允许的跨域 Origin（生产默认留空，按需显式指定，绝不使用通配符 *）
       # 本地/跨端参考示例：http://localhost:5173,http://localhost:1420,tauri://localhost,http://tauri.localhost,chrome-extension://<your-extension-id>
       ZV_CORS_ORIGINS: ${ZV_CORS_ORIGINS:-}
-      # 可选：前置反向代理的 CIDR 网段（如 172.16.0.0/12,127.0.0.1/32）
+      # 可选：前置反向代理的 CIDR 网段（如 172.16.0.0/12,127.0.0.1/32）及可选共享鉴权头密钥
       ZV_TRUSTED_PROXIES: ${ZV_TRUSTED_PROXIES:-}
+      ZV_PROXY_SECRET: ${ZV_PROXY_SECRET:-}
       ZV_ALLOW_REGISTRATION: ${ZV_ALLOW_REGISTRATION:-true}
       ZV_RATE_LIMIT_PER_MIN: ${ZV_RATE_LIMIT_PER_MIN:-30}
       ZV_REGISTRATION_CODE: ${ZV_REGISTRATION_CODE:-}

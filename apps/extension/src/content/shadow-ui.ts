@@ -199,6 +199,8 @@ export class ZeroVaultShadowUi {
   private currentContext: ContentPageContext | null = null;
   private openForm: DetectedAuthForm | null = null;
   private openAnchor: HTMLInputElement | null = null;
+  private popoverOpenedAt = 0;
+  private bannerOpenedAt = 0;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly handleReposition = () => {
@@ -289,6 +291,7 @@ export class ZeroVaultShadowUi {
         btn.innerHTML = SHIELD_SVG;
 
         btn.addEventListener('click', (ev) => {
+          if (ev.isTrusted === false) return;
           ev.preventDefault();
           ev.stopPropagation();
           if (this.openAnchor === input) {
@@ -334,6 +337,7 @@ export class ZeroVaultShadowUi {
     }
     this.openAnchor = anchor;
     this.openForm = form;
+    this.popoverOpenedAt = Date.now();
     this.popoverLayer.replaceChildren();
 
     const pop = document.createElement('div');
@@ -382,6 +386,8 @@ export class ZeroVaultShadowUi {
 
         row.append(nameEl, userEl);
         row.addEventListener('click', (ev) => {
+          if (ev.isTrusted === false) return;
+          if (Date.now() - this.popoverOpenedAt < 180) return;
           ev.preventDefault();
           ev.stopPropagation();
           const targetForm = this.openForm ?? form;
@@ -420,6 +426,7 @@ export class ZeroVaultShadowUi {
     if (decision.action === 'none') return;
     if (!this.ensureMounted() || !this.bannerLayer) return;
 
+    this.bannerOpenedAt = Date.now();
     this.bannerLayer.replaceChildren();
     const banner = document.createElement('div');
     banner.className = 'zv-banner';
@@ -446,7 +453,9 @@ export class ZeroVaultShadowUi {
     saveBtn.type = 'button';
     saveBtn.className = 'zv-btn zv-btn-primary';
     saveBtn.textContent = decision.action === 'update' ? '更新现有密码' : '保存到 ZeroVault';
-    saveBtn.addEventListener('click', () => {
+    saveBtn.addEventListener('click', (ev) => {
+      if (ev.isTrusted === false) return;
+      if (Date.now() - this.bannerOpenedAt < 180) return;
       this.bannerLayer?.replaceChildren();
       void this.callbacks.onSaveCredential({
         mode: decision.action === 'update' ? 'update' : 'create',
@@ -460,7 +469,8 @@ export class ZeroVaultShadowUi {
     ignoreBtn.type = 'button';
     ignoreBtn.className = 'zv-btn';
     ignoreBtn.textContent = '本次忽略';
-    ignoreBtn.addEventListener('click', () => {
+    ignoreBtn.addEventListener('click', (ev) => {
+      if (ev.isTrusted === false) return;
       this.bannerLayer?.replaceChildren();
     });
 
@@ -468,7 +478,9 @@ export class ZeroVaultShadowUi {
     neverBtn.type = 'button';
     neverBtn.className = 'zv-btn';
     neverBtn.textContent = '此网站永不提示';
-    neverBtn.addEventListener('click', () => {
+    neverBtn.addEventListener('click', (ev) => {
+      if (ev.isTrusted === false) return;
+      if (Date.now() - this.bannerOpenedAt < 180) return;
       this.bannerLayer?.replaceChildren();
       void this.callbacks.onExcludeDomain();
     });

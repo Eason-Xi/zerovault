@@ -158,6 +158,39 @@ fn uri_matching_covers_all_modes_and_never_panics() {
     assert!(!match_uri(&long_re, "aaaa", UriMatchMode::Regex));
 
     assert!(!match_uri("https://example.com", "https://example.com", UriMatchMode::Never));
+
+    // NEW-08: 裸 host:port 不被 Url::parse 误判为自定义 scheme（默认按 https 保护不降级到 http），且 StartsWith 强校验同源边界
+    assert!(match_uri(
+        "localhost:3000",
+        "https://localhost:3000/dashboard",
+        UriMatchMode::Host
+    ));
+    assert!(!match_uri(
+        "localhost:3000",
+        "http://localhost:3000/dashboard",
+        UriMatchMode::Host
+    ));
+    assert!(!match_uri(
+        "localhost:3000",
+        "https://localhost:8080/dashboard",
+        UriMatchMode::Host
+    ));
+    assert!(match_uri(
+        "git.corp.com:8443",
+        "https://git.corp.com:8443/org/repo",
+        UriMatchMode::Domain
+    ));
+    assert!(!match_uri("javascript:123", "https://javascript:123/", UriMatchMode::Domain));
+    assert!(!match_uri(
+        "https://bank.com",
+        "https://bank.com.evil.example/login",
+        UriMatchMode::StartsWith
+    ));
+    assert!(!match_uri(
+        "https://bank.com:443/app",
+        "https://bank.com:8443/app/home",
+        UriMatchMode::StartsWith
+    ));
 }
 
 #[test]

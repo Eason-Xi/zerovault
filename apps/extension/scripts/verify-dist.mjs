@@ -74,7 +74,7 @@ if (manifest.manifest_version !== 3) {
 const csp = manifest.content_security_policy?.extension_pages ?? '';
 if (
   !csp.includes("script-src 'self' 'wasm-unsafe-eval'") ||
-  !csp.includes("object-src 'self'") ||
+  !csp.includes("object-src 'none'") ||
   /unsafe-inline|'unsafe-eval'|https?:\/\//i.test(csp)
 ) {
   fail(`CSP 配置不符合严格安全策略: ${csp}`);

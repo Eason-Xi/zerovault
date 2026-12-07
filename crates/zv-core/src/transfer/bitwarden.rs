@@ -456,7 +456,10 @@ pub fn import_bitwarden_json(json_str: &str) -> Result<VaultExportData> {
             .and_then(|fid| folder_id_map.get(fid).copied());
 
         let mut custom_fields = Vec::new();
-        let mut is_api_key = false;
+        let mut is_api_key = raw.fields.iter().any(|f| {
+            f.name == "zv_api_service"
+                || (f.name == "zv_item_type" && f.value.as_deref() == Some("api_key"))
+        });
         let mut api_service: Option<String> = None;
         let mut api_env: Vec<EnvEntry> = Vec::new();
         let mut ssh_passphrase: Option<String> = None;

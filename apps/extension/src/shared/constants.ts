@@ -11,10 +11,12 @@ export const STORAGE_KEYS = {
 
 /** 受限会话内存存储键（chrome.storage.session，TRUSTED_CONTEXTS） */
 export const SESSION_STORAGE_KEY = 'zv:session:state';
+export const SESSION_CLIPBOARD_KEY = 'zv:session:clipboard';
 
 /** Service Worker 闹钟名称 */
 export const ALARM_AUTO_LOCK = 'zv:auto-lock';
 export const ALARM_PERIODIC_SYNC = 'zv:periodic-sync';
+export const ALARM_CLIPBOARD_CLEAR = 'zv:clipboard-clear';
 
 /** 周期性后台增量同步间隔（分钟） */
 export const PERIODIC_SYNC_INTERVAL_MINUTES = 5;

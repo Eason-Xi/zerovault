@@ -4,6 +4,7 @@ use std::net::IpAddr;
 
 use anyhow::{bail, Context, Result};
 use ipnet::IpNet;
+use zeroize::Zeroizing;
 use zv_core::crypto::KdfPolicy;
 
 /// 服务端运行环境
@@ -13,18 +14,19 @@ pub enum ServerEnv {
     Production,
 }
 
-/// 服务端配置（Debug 实现已脱敏隐藏敏感密钥）
+/// 服务端配置（所有秘密字段均包裹 Zeroizing，Debug 实现脱敏隐藏敏感密钥）
 #[derive(Clone)]
 pub struct ServerConfig {
     pub env: ServerEnv,
     pub bind_addr: String,
     pub db_path: String,
-    pub jwt_secret: Option<Vec<u8>>,
-    pub prelogin_pepper: Option<Vec<u8>>,
+    pub jwt_secret: Option<Zeroizing<Vec<u8>>>,
+    pub prelogin_pepper: Option<Zeroizing<Vec<u8>>>,
     pub cors_origins: Vec<String>,
     pub trusted_proxies: Vec<IpNet>,
+    pub proxy_secret: Option<Zeroizing<Vec<u8>>>,
     pub allow_registration: bool,
-    pub registration_code: Option<Vec<u8>>,
+    pub registration_code: Option<Zeroizing<Vec<u8>>>,
     pub rate_limit_per_min: u32,
     pub access_token_ttl_secs: i64,
     pub refresh_token_ttl_days: i64,
@@ -48,7 +50,15 @@ impl fmt::Debug for ServerConfig {
             )
             .field("cors_origins", &self.cors_origins)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field(
+                "proxy_secret",
+                &self.proxy_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("allow_registration", &self.allow_registration)
+            .field(
+                "registration_code",
+                &self.registration_code.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("rate_limit_per_min", &self.rate_limit_per_min)
             .field("access_token_ttl_secs", &self.access_token_ttl_secs)
             .field("refresh_token_ttl_days", &self.refresh_token_ttl_days)
@@ -74,6 +84,7 @@ impl ServerConfig {
         let jwt_secret = parse_secret_env("ZV_JWT_SECRET")?;
         let prelogin_pepper = parse_secret_env("ZV_PRELOGIN_PEPPER")?;
         let registration_code = parse_secret_env("ZV_REGISTRATION_CODE")?;
+        let proxy_secret = parse_secret_env("ZV_PROXY_SECRET")?;
 
         if server_env == ServerEnv::Production {
             if jwt_secret.is_none() {
@@ -115,6 +126,7 @@ impl ServerConfig {
             prelogin_pepper,
             cors_origins,
             trusted_proxies,
+            proxy_secret,
             allow_registration,
             registration_code,
             rate_limit_per_min: rate_limit_per_min.max(1),
@@ -132,10 +144,15 @@ impl ServerConfig {
             env: ServerEnv::Development,
             bind_addr: "127.0.0.1:0".to_string(),
             db_path: db_path.into(),
-            jwt_secret: Some(b"test-jwt-secret-key-at-least-32-bytes-long".to_vec()),
-            prelogin_pepper: Some(b"test-prelogin-pepper-key-at-least-32bytes".to_vec()),
+            jwt_secret: Some(Zeroizing::new(
+                b"test-jwt-secret-key-at-least-32-bytes-long".to_vec(),
+            )),
+            prelogin_pepper: Some(Zeroizing::new(
+                b"test-prelogin-pepper-key-at-least-32bytes".to_vec(),
+            )),
             cors_origins: vec!["http://localhost:5173".to_string()],
             trusted_proxies: Vec::new(),
+            proxy_secret: None,
             allow_registration: true,
             registration_code: None,
             rate_limit_per_min,
@@ -161,17 +178,21 @@ fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpNet>> {
     Ok(nets)
 }
 
-fn parse_secret_env(var_name: &str) -> Result<Option<Vec<u8>>> {
+fn parse_secret_env(var_name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     match env::var(var_name) {
         Ok(raw) => {
+            let raw = Zeroizing::new(raw);
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Ok(None);
             }
             if trimmed.len() < 32 {
-                bail!("环境变量 {var_name} 长度至少需要 32 字节（当前 {} 字节）", trimmed.len());
+                bail!(
+                    "环境变量 {var_name} 长度至少需要 32 字节（当前 {} 字节）",
+                    trimmed.len()
+                );
             }
-            Ok(Some(trimmed.as_bytes().to_vec()))
+            Ok(Some(Zeroizing::new(trimmed.as_bytes().to_vec())))
         }
         Err(_) => Ok(None),
     }

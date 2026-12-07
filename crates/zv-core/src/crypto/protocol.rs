@@ -122,6 +122,10 @@ pub struct RecoveryResetPayload {
     pub new_kdf_salt: String,
     pub new_auth_verifier: String,
     pub new_master_wrapped_vault_key: CipherEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_recovery_auth_verifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_recovery_wrapped_vault_key: Option<CipherEnvelope>,
 }
 
 impl fmt::Debug for RecoveryResetPayload {
@@ -130,7 +134,51 @@ impl fmt::Debug for RecoveryResetPayload {
             .field("recovery_auth_verifier", &"[REDACTED]")
             .field("new_kdf", &self.new_kdf)
             .field("new_auth_verifier", &"[REDACTED]")
+            .field(
+                "new_recovery_auth_verifier",
+                &self.new_recovery_auth_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
+    }
+}
+
+/// 轮换恢复码请求载荷（已登录验证当前主密码凭证后吊销旧恢复码）
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RecoveryRotationPayload {
+    pub auth_verifier: String,
+    pub new_recovery_auth_verifier: String,
+    pub new_recovery_wrapped_vault_key: CipherEnvelope,
+}
+
+impl fmt::Debug for RecoveryRotationPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryRotationPayload")
+            .field("auth_verifier", &"[REDACTED]")
+            .field("new_recovery_auth_verifier", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 客户端轮换恢复码输出（含提交服务端的载荷与新可读恢复码）
+pub struct RecoveryRotationOutput {
+    pub payload: RecoveryRotationPayload,
+    pub recovery_key_formatted: String,
+}
+
+impl fmt::Debug for RecoveryRotationOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryRotationOutput")
+            .field("payload", &self.payload)
+            .field("recovery_key_formatted", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl RecoveryRotationOutput {
+    pub fn zeroize_sensitive(&mut self) {
+        self.recovery_key_formatted.zeroize();
+        self.payload.auth_verifier.zeroize();
+        self.payload.new_recovery_auth_verifier.zeroize();
     }
 }
 
@@ -296,9 +344,72 @@ pub fn recover_and_reset_password(
         new_kdf_salt,
         new_auth_verifier: new_server_auth_key.to_base64url(),
         new_master_wrapped_vault_key,
+        new_recovery_auth_verifier: None,
+        new_recovery_wrapped_vault_key: None,
     };
 
     Ok((payload, vault_key))
+}
+
+/// 在已解锁状态下为账户生成全新的 256-bit 恢复码并重新封装 VaultKey，吊销旧恢复码
+pub fn rotate_recovery_key(
+    user_id: Uuid,
+    vault_key: &VaultKey,
+    auth_verifier: String,
+) -> Result<RecoveryRotationOutput> {
+    let new_recovery_key = generate_recovery_key()?;
+    let (new_recovery_auth_key, new_recovery_wrap_key) =
+        derive_recovery_subkeys(&new_recovery_key)?;
+    let recovery_key_formatted = format_recovery_key(&new_recovery_key);
+
+    let new_recovery_wrapped_vault_key = encrypt_with_key(
+        new_recovery_wrap_key.as_bytes(),
+        vault_key.as_bytes(),
+        &AadContext::RecoveryWrapVaultKey { user_id },
+    )?;
+
+    Ok(RecoveryRotationOutput {
+        payload: RecoveryRotationPayload {
+            auth_verifier,
+            new_recovery_auth_verifier: new_recovery_auth_key.to_base64url(),
+            new_recovery_wrapped_vault_key,
+        },
+        recovery_key_formatted,
+    })
+}
+
+/// 使用旧恢复码重置主密码的同时一并轮换生成新恢复码（一次性作废旧恢复码）
+pub fn recover_and_rotate_recovery_key(
+    user_id: Uuid,
+    recovery_key_str: &str,
+    recovery_wrapped_vault_key: &CipherEnvelope,
+    new_master_password: &str,
+    new_kdf: KdfParams,
+    policy: KdfPolicy,
+) -> Result<(RecoveryResetPayload, VaultKey, String)> {
+    let (mut payload, vault_key) = recover_and_reset_password(
+        user_id,
+        recovery_key_str,
+        recovery_wrapped_vault_key,
+        new_master_password,
+        new_kdf,
+        policy,
+    )?;
+
+    let new_recovery_key = generate_recovery_key()?;
+    let (new_recovery_auth_key, new_recovery_wrap_key) =
+        derive_recovery_subkeys(&new_recovery_key)?;
+    let recovery_key_formatted = format_recovery_key(&new_recovery_key);
+    let new_recovery_wrapped_vault_key = encrypt_with_key(
+        new_recovery_wrap_key.as_bytes(),
+        vault_key.as_bytes(),
+        &AadContext::RecoveryWrapVaultKey { user_id },
+    )?;
+
+    payload.new_recovery_auth_verifier = Some(new_recovery_auth_key.to_base64url());
+    payload.new_recovery_wrapped_vault_key = Some(new_recovery_wrapped_vault_key);
+
+    Ok((payload, vault_key, recovery_key_formatted))
 }
 
 /// 将任意可序列化密码库记录（VaultItem 或 Folder）加密为带完整 AAD 绑定的信封

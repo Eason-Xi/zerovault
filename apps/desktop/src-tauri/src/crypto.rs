@@ -8,9 +8,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zv_core::audit::{audit_vault as core_audit_vault, AuditReport};
 use zv_core::crypto::{
     decrypt_vault_record, derive_login_material, derive_recovery_material, encrypt_vault_record,
-    prepare_registration, recover_and_reset_password, rotate_master_password,
-    unwrap_vault_key_with_master, unwrap_vault_key_with_recovery, CipherEnvelope, KdfParams,
-    KdfPolicy, MasterWrapKey, PasswordRotationPayload, RecoveryResetPayload, RecoveryWrapKey,
+    prepare_registration, recover_and_reset_password, recover_and_rotate_recovery_key,
+    rotate_master_password, rotate_recovery_key, unwrap_vault_key_with_master,
+    unwrap_vault_key_with_recovery, CipherEnvelope, KdfParams, KdfPolicy, MasterWrapKey,
+    PasswordRotationPayload, RecoveryResetPayload, RecoveryRotationPayload, RecoveryWrapKey,
     RegistrationBundle, VaultKey,
 };
 use zv_core::generator::{
@@ -120,10 +121,16 @@ impl fmt::Debug for DeriveLoginKeysRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeriveLoginKeysResponse {
     pub auth_verifier: String,
     pub master_wrap_key_b64: String,
+}
+
+impl fmt::Debug for DeriveLoginKeysResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeriveLoginKeysResponse([REDACTED])")
+    }
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -148,9 +155,15 @@ impl fmt::Debug for UnwrapVaultKeyRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct UnwrapVaultKeyResponse {
     pub vault_key_b64: String,
+}
+
+impl fmt::Debug for UnwrapVaultKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UnwrapVaultKeyResponse([REDACTED])")
+    }
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -185,10 +198,16 @@ impl fmt::Debug for DeriveRecoveryKeysRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeriveRecoveryKeysResponse {
     pub recovery_auth_verifier: String,
     pub recovery_wrap_key_b64: String,
+}
+
+impl fmt::Debug for DeriveRecoveryKeysResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeriveRecoveryKeysResponse([REDACTED])")
+    }
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -202,6 +221,9 @@ pub struct PrepareRecoveryCompleteRequest {
     #[serde(default)]
     #[zeroize(skip)]
     pub new_kdf: Option<KdfParams>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub rotate_recovery_key: bool,
 }
 
 impl fmt::Debug for PrepareRecoveryCompleteRequest {
@@ -213,10 +235,37 @@ impl fmt::Debug for PrepareRecoveryCompleteRequest {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct PrepareRecoveryCompleteResponse {
+    #[zeroize(skip)]
     pub payload: RecoveryResetPayload,
     pub vault_key_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_recovery_key_formatted: Option<String>,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PrepareRotateRecoveryRequest {
+    #[zeroize(skip)]
+    pub user_id: Uuid,
+    pub vault_key_b64: String,
+    pub auth_verifier: String,
+}
+
+impl fmt::Debug for PrepareRotateRecoveryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrepareRotateRecoveryRequest")
+            .field("user_id", &self.user_id)
+            .field("secrets", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+pub struct PrepareRotateRecoveryResponse {
+    #[zeroize(skip)]
+    pub payload: RecoveryRotationPayload,
+    pub recovery_key_formatted: String,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -267,11 +316,18 @@ impl fmt::Debug for DecryptRecordRequest {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct TotpGenerateRequest {
     pub input: String,
     #[serde(default)]
+    #[zeroize(skip)]
     pub unix_secs: Option<u64>,
+}
+
+impl fmt::Debug for TotpGenerateRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TotpGenerateRequest([REDACTED])")
+    }
 }
 
 #[derive(Deserialize)]
@@ -305,10 +361,22 @@ pub struct ExportZvbakRequest {
     pub kdf: Option<KdfParams>,
 }
 
+impl fmt::Debug for ExportZvbakRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ExportZvbakRequest([REDACTED])")
+    }
+}
+
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ImportZvbakRequest {
     pub zvbak_json: String,
     pub backup_password: String,
+}
+
+impl fmt::Debug for ImportZvbakRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ImportZvbakRequest([REDACTED])")
+    }
 }
 
 // ==================== 纯业务逻辑（支持直接单测验证） ====================
@@ -377,18 +445,45 @@ pub fn prepare_recovery_complete_impl(
     req: PrepareRecoveryCompleteRequest,
 ) -> DesktopResult<PrepareRecoveryCompleteResponse> {
     let new_kdf = req.new_kdf.clone().unwrap_or_default();
-    let (payload, vault_key) = recover_and_reset_password(
-        req.user_id,
-        &req.recovery_key,
-        &req.recovery_wrapped_vault_key,
-        &req.new_master_password,
-        new_kdf,
-        KdfPolicy::Production,
-    )?;
+    let (payload, vault_key, new_recovery_key_formatted) = if req.rotate_recovery_key {
+        let (p, vk, rk) = recover_and_rotate_recovery_key(
+            req.user_id,
+            &req.recovery_key,
+            &req.recovery_wrapped_vault_key,
+            &req.new_master_password,
+            new_kdf,
+            KdfPolicy::Production,
+        )?;
+        (p, vk, Some(rk))
+    } else {
+        let (p, vk) = recover_and_reset_password(
+            req.user_id,
+            &req.recovery_key,
+            &req.recovery_wrapped_vault_key,
+            &req.new_master_password,
+            new_kdf,
+            KdfPolicy::Production,
+        )?;
+        (p, vk, None)
+    };
     Ok(PrepareRecoveryCompleteResponse {
         payload,
         vault_key_b64: vault_key.to_base64url(),
+        new_recovery_key_formatted,
     })
+}
+
+pub fn prepare_rotate_recovery_impl(
+    req: PrepareRotateRecoveryRequest,
+) -> DesktopResult<PrepareRotateRecoveryResponse> {
+    let vault_key = VaultKey::from_base64url(&req.vault_key_b64)?;
+    let mut out = rotate_recovery_key(req.user_id, &vault_key, req.auth_verifier.clone())?;
+    let resp = PrepareRotateRecoveryResponse {
+        payload: out.payload.clone(),
+        recovery_key_formatted: out.recovery_key_formatted.clone(),
+    };
+    out.zeroize_sensitive();
+    Ok(resp)
 }
 
 pub fn encrypt_record_impl(req: EncryptRecordRequest) -> DesktopResult<CipherEnvelope> {
@@ -472,6 +567,13 @@ pub async fn crypto_prepare_recovery_complete(
     req: PrepareRecoveryCompleteRequest,
 ) -> DesktopResult<PrepareRecoveryCompleteResponse> {
     run_blocking(move || prepare_recovery_complete_impl(req)).await
+}
+
+#[tauri::command]
+pub fn crypto_prepare_rotate_recovery(
+    req: PrepareRotateRecoveryRequest,
+) -> DesktopResult<PrepareRotateRecoveryResponse> {
+    prepare_rotate_recovery_impl(req)
 }
 
 #[tauri::command]
@@ -849,7 +951,7 @@ mod tests {
 
         let unwrapped = unwrap_vault_key_core(&UnwrapVaultKeyRequest {
             user_id: reg.bundle.user_id,
-            wrap_key_b64: login.master_wrap_key_b64,
+            wrap_key_b64: login.master_wrap_key_b64.clone(),
             envelope: reg.bundle.master_wrapped_vault_key.clone(),
             is_recovery: false,
         })
@@ -860,7 +962,7 @@ mod tests {
         let rotated = prepare_rotate_password_impl(PrepareRotatePasswordRequest {
             user_id: reg.bundle.user_id,
             vault_key_b64: reg.vault_key_b64.clone(),
-            old_auth_verifier: login.auth_verifier,
+            old_auth_verifier: login.auth_verifier.clone(),
             new_master_password: "New-Strong-Password-2026!".to_string(),
             new_kdf: None,
         })
@@ -873,7 +975,7 @@ mod tests {
         .unwrap();
         let unwrapped2 = unwrap_vault_key_core(&UnwrapVaultKeyRequest {
             user_id: reg.bundle.user_id,
-            wrap_key_b64: login2.master_wrap_key_b64,
+            wrap_key_b64: login2.master_wrap_key_b64.clone(),
             envelope: rotated.new_master_wrapped_vault_key,
             is_recovery: false,
         })
@@ -887,6 +989,7 @@ mod tests {
             recovery_wrapped_vault_key: reg.bundle.recovery_wrapped_vault_key,
             new_master_password: "Recovered-Password-888!".to_string(),
             new_kdf: None,
+            rotate_recovery_key: false,
         })
         .unwrap();
         assert_eq!(recovered.vault_key_b64, reg.vault_key_b64);

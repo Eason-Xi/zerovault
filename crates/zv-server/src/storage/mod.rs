@@ -65,7 +65,8 @@ pub trait Storage: Send + Sync {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, ()>;
 
-    /// 在单事务内通过恢复流程重置主密码，并撤销全部已有设备会话
+    /// 在单事务内通过恢复流程重置主密码（可选同步轮换恢复码），并撤销全部已有设备会话
+    #[allow(clippy::too_many_arguments)]
     fn recover_password_atomic(
         &self,
         user_id: Uuid,
@@ -73,6 +74,16 @@ pub trait Storage: Send + Sync {
         new_kdf_salt: String,
         new_auth_hash: String,
         new_wrapped_vault_key: CipherEnvelope,
+        new_recovery: Option<(String, CipherEnvelope)>,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, ()>;
+
+    /// 在单事务内轮换恢复码认证哈希与恢复封装密钥（立即吊销旧恢复码）
+    fn rotate_recovery_atomic(
+        &self,
+        user_id: Uuid,
+        new_recovery_auth_hash: String,
+        new_recovery_wrapped_vault_key: CipherEnvelope,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, ()>;
 

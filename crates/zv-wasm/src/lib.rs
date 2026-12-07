@@ -14,9 +14,9 @@ pub mod api {
     use zv_core::crypto::{
         decrypt_vault_record, derive_login_material, derive_recovery_material,
         encrypt_vault_record, prepare_registration, recover_and_reset_password,
-        rotate_master_password, unwrap_vault_key_with_master, unwrap_vault_key_with_recovery,
-        CipherEnvelope, KdfParams, KdfPolicy, MasterWrapKey, RecoveryWrapKey, RegistrationBundle,
-        VaultKey,
+        recover_and_rotate_recovery_key, rotate_master_password, rotate_recovery_key,
+        unwrap_vault_key_with_master, unwrap_vault_key_with_recovery, CipherEnvelope, KdfParams,
+        KdfPolicy, MasterWrapKey, RecoveryWrapKey, RegistrationBundle, VaultKey,
     };
     use zv_core::generator::{
         generate_passphrase as core_gen_passphrase, generate_password as core_gen_password,
@@ -224,12 +224,16 @@ pub mod api {
         pub new_master_password: String,
         #[serde(default)]
         pub new_kdf: Option<KdfParams>,
+        #[serde(default)]
+        pub rotate_recovery_key: bool,
     }
 
     #[derive(Serialize)]
     pub struct PrepareRecoveryCompleteResponse {
         pub payload: zv_core::crypto::RecoveryResetPayload,
         pub vault_key_b64: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub new_recovery_key_formatted: Option<String>,
     }
 
     pub fn prepare_recovery_complete_with_policy(
@@ -238,26 +242,72 @@ pub mod api {
     ) -> Result<String, String> {
         let mut req: PrepareRecoveryCompleteRequest = parse_json(raw_json)?;
         let new_kdf = req.new_kdf.take().unwrap_or_default();
-        let res = recover_and_reset_password(
-            req.user_id,
-            &req.recovery_key,
-            &req.recovery_wrapped_vault_key,
-            &req.new_master_password,
-            new_kdf,
-            policy,
-        );
+        let res = if req.rotate_recovery_key {
+            recover_and_rotate_recovery_key(
+                req.user_id,
+                &req.recovery_key,
+                &req.recovery_wrapped_vault_key,
+                &req.new_master_password,
+                new_kdf,
+                policy,
+            )
+            .map(|(p, vk, rk)| (p, vk, Some(rk)))
+        } else {
+            recover_and_reset_password(
+                req.user_id,
+                &req.recovery_key,
+                &req.recovery_wrapped_vault_key,
+                &req.new_master_password,
+                new_kdf,
+                policy,
+            )
+            .map(|(p, vk)| (p, vk, None))
+        };
         req.recovery_key.zeroize();
         req.new_master_password.zeroize();
-        let (payload, vault_key) = res.map_err(err_json)?;
+        let (payload, vault_key, new_recovery_key_formatted) = res.map_err(err_json)?;
         let resp = PrepareRecoveryCompleteResponse {
             payload,
             vault_key_b64: vault_key.to_base64url(),
+            new_recovery_key_formatted,
         };
         to_json(&resp)
     }
 
     pub fn prepare_recovery_complete(raw_json: &str) -> Result<String, String> {
         prepare_recovery_complete_with_policy(raw_json, KdfPolicy::Production)
+    }
+
+    #[derive(Deserialize)]
+    pub struct PrepareRotateRecoveryRequest {
+        pub user_id: Uuid,
+        pub vault_key_b64: String,
+        pub auth_verifier: String,
+    }
+
+    #[derive(Serialize)]
+    pub struct PrepareRotateRecoveryResponse {
+        pub payload: zv_core::crypto::RecoveryRotationPayload,
+        pub recovery_key_formatted: String,
+    }
+
+    pub fn prepare_rotate_recovery(raw_json: &str) -> Result<String, String> {
+        let mut req: PrepareRotateRecoveryRequest = parse_json(raw_json)?;
+        let vk_res = VaultKey::from_base64url(&req.vault_key_b64);
+        req.vault_key_b64.zeroize();
+        let vault_key = vk_res.map_err(err_json)?;
+        let mut out = rotate_recovery_key(
+            req.user_id,
+            &vault_key,
+            std::mem::take(&mut req.auth_verifier),
+        )
+        .map_err(err_json)?;
+        let resp = PrepareRotateRecoveryResponse {
+            payload: out.payload.clone(),
+            recovery_key_formatted: out.recovery_key_formatted.clone(),
+        };
+        out.zeroize_sensitive();
+        to_json(&resp)
     }
 
     #[derive(Deserialize)]
@@ -483,6 +533,11 @@ pub fn derive_recovery_keys(req_json: &str) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn prepare_recovery_complete(req_json: &str) -> Result<String, JsValue> {
     api::prepare_recovery_complete(req_json).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn prepare_rotate_recovery(req_json: &str) -> Result<String, JsValue> {
+    api::prepare_rotate_recovery(req_json).map_err(to_js_err)
 }
 
 #[wasm_bindgen]

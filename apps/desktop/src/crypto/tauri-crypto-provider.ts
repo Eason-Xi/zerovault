@@ -13,6 +13,7 @@ import {
   type PasswordRotationPayload,
   type PrepareRecoveryCompleteResult,
   type PrepareRegisterResult,
+  type PrepareRotateRecoveryResult,
   type RecoveryKeyMaterial,
   type TotpCode,
   type TotpConfig,
@@ -128,6 +129,7 @@ export class TauriCryptoProvider implements CryptoProvider {
     recoveryWrappedVaultKey: CipherEnvelope;
     newMasterPassword: string;
     newKdf?: KdfParams;
+    rotateRecoveryKey?: boolean;
   }): Promise<PrepareRecoveryCompleteResult> {
     return this.call<PrepareRecoveryCompleteResult>(
       'crypto_prepare_recovery_complete',
@@ -138,9 +140,26 @@ export class TauriCryptoProvider implements CryptoProvider {
           recovery_wrapped_vault_key: params.recoveryWrappedVaultKey,
           new_master_password: params.newMasterPassword,
           ...(params.newKdf ? { new_kdf: params.newKdf } : {}),
+          ...(params.rotateRecoveryKey !== undefined
+            ? { rotate_recovery_key: Boolean(params.rotateRecoveryKey) }
+            : {}),
         },
       },
     );
+  }
+
+  prepareRotateRecovery(params: {
+    userId: string;
+    vaultKeyB64: string;
+    authVerifier: string;
+  }): Promise<PrepareRotateRecoveryResult> {
+    return this.call<PrepareRotateRecoveryResult>('crypto_prepare_rotate_recovery', {
+      req: {
+        user_id: params.userId,
+        vault_key_b64: params.vaultKeyB64,
+        auth_verifier: params.authVerifier,
+      },
+    });
   }
 
   encryptRecord(req: EncryptRecordRequest): Promise<CipherEnvelope> {

@@ -59,9 +59,14 @@ export function assertTrustedSender(
   }
 
   const senderUrl = typeof sender.url === 'string' ? sender.url : '';
+  const runtimeBaseUrl =
+    typeof chrome !== 'undefined' && typeof chrome.runtime?.getURL === 'function'
+      ? chrome.runtime.getURL('')
+      : '';
   const isChromeExtPage = senderUrl.startsWith(`chrome-extension://${runtimeId}/`);
-  const isFirefoxExtPage =
-    senderUrl.startsWith('moz-extension://') && !senderUrl.includes('://null');
+  const isFirefoxExtPage = runtimeBaseUrl.startsWith('moz-extension://')
+    ? senderUrl.startsWith(runtimeBaseUrl)
+    : senderUrl.startsWith('moz-extension://') && !senderUrl.includes('://null');
   const isExtensionPage = isChromeExtPage || isFirefoxExtPage;
 
   if (requireExtensionPage && !isExtensionPage) {

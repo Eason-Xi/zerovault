@@ -184,6 +184,11 @@ impl KeychainService {
             .map_err(|e| DesktopError::keychain("KEYCHAIN_UNAVAILABLE", format!("任务异常: {e}")))?
     }
 
+    pub async fn has_secret(&self, account: String) -> DesktopResult<bool> {
+        let secret = self.get_secret(account).await?;
+        Ok(secret.is_some())
+    }
+
     pub async fn delete_secret(&self, account: String) -> DesktopResult<()> {
         let validated = Self::validate_account_key(&account)?.to_string();
         let backend = Arc::clone(&self.backend);
@@ -219,6 +224,14 @@ pub async fn keychain_get_secret(
 ) -> DesktopResult<Option<String>> {
     let val = state.keychain.get_secret(account).await?;
     Ok(val.map(|s| s.to_string()))
+}
+
+#[tauri::command]
+pub async fn keychain_has_secret(
+    account: String,
+    state: State<'_, AppState>,
+) -> DesktopResult<bool> {
+    state.keychain.has_secret(account).await
 }
 
 #[tauri::command]
@@ -313,11 +326,13 @@ mod tests {
                 .set_secret(key.clone(), Zeroizing::new("secret-val".to_string()))
                 .await
                 .unwrap();
+            assert!(ok_svc.has_secret(key.clone()).await.unwrap());
             assert_eq!(
                 ok_svc.get_secret(key.clone()).await.unwrap().as_deref().map(|s| s.as_str()),
                 Some("secret-val")
             );
             ok_svc.delete_secret(key.clone()).await.unwrap();
+            assert!(!ok_svc.has_secret(key.clone()).await.unwrap());
             assert!(ok_svc.get_secret(key).await.unwrap().is_none());
 
             // 不可用环境（如无 Secret Service 的 Linux CI）：优雅降级不 panic

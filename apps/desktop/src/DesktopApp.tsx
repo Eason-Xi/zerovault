@@ -7,8 +7,8 @@ import {
   clearRustSessionSecrets,
   deleteKeychainSecret,
   getDesktopDeviceInfo,
-  getKeychainSecret,
   getKeychainStatus,
+  hasKeychainSecret,
   isTauriRuntime,
 } from './desktop/native-bridge.js';
 import { createTauriPlatformAdapter } from './platform/tauri-platform-adapter.js';
@@ -91,10 +91,9 @@ export function DesktopApp() {
         const acc = session.getSnapshot().account;
         let hasStoredSecret = false;
         if (kcStatus?.available && acc) {
-          const found = await getKeychainSecret(`unlock:${acc.userId}`).catch(
-            () => null,
+          hasStoredSecret = await hasKeychainSecret(`unlock:${acc.userId}`).catch(
+            () => false,
           );
-          hasStoredSecret = Boolean(found);
         }
         if (active && kcStatus) {
           setKeychainInfo({

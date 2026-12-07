@@ -38,6 +38,8 @@ pub struct PreloginResp {
 struct RegisterReq<'a> {
     #[serde(flatten)]
     bundle: &'a RegistrationBundle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_code: Option<&'a str>,
     device_name: &'a str,
     platform: &'a str,
 }
@@ -93,6 +95,10 @@ pub struct RecoverCompleteReq<'a> {
     pub new_kdf_salt: &'a str,
     pub new_auth_verifier: &'a str,
     pub new_master_wrapped_vault_key: &'a CipherEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_recovery_auth_verifier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_recovery_wrapped_vault_key: Option<&'a CipherEnvelope>,
 }
 
 #[derive(Deserialize)]
@@ -215,6 +221,7 @@ impl ApiClient {
     pub async fn register(
         &self,
         bundle: &RegistrationBundle,
+        registration_code: Option<&str>,
         device_name: &str,
     ) -> Result<AuthSessionResp> {
         let resp = self
@@ -222,6 +229,7 @@ impl ApiClient {
             .post(format!("{}/api/v1/auth/register", self.base_url))
             .json(&RegisterReq {
                 bundle,
+                registration_code,
                 device_name,
                 platform: "cli",
             })

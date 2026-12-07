@@ -5,12 +5,10 @@ dist/
 *.tsbuildinfo
 coverage/
 
-# Rust 构建产物与锁文件
+# Rust 构建产物
 target/
 src-tauri/target/
 src-tauri/gen/
-src-tauri/Cargo.lock
-Cargo.lock
 **/*.rs.bk
 
 # 本地运行时与敏感临时文件

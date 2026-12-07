@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use serde_json::json;
 use zv_core::crypto::{
     derive_login_material, derive_recovery_material, prepare_registration,
-    recover_and_reset_password, unwrap_vault_key_with_master, KdfParams, KdfPolicy,
+    recover_and_reset_password, recover_and_rotate_recovery_key, unwrap_vault_key_with_master,
+    KdfParams, KdfPolicy,
 };
 
 use crate::cli::{
@@ -49,8 +50,15 @@ pub async fn cmd_register(
 
     let kdf = KdfParams::default_production();
     let out = prepare_registration(&args.email, &password, kdf, KdfPolicy::Production)?;
+    let reg_code = args
+        .registration_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let resp = client.register(&out.bundle, &args.device_name).await?;
+    let resp = client
+        .register(&out.bundle, reg_code, &args.device_name)
+        .await?;
 
     clear_session(data_dir)?;
     let account = AccountRow {
@@ -229,27 +237,24 @@ pub fn cmd_status(store: &LocalStore, data_dir: &Path, args: StatusArgs) -> Resu
 
 pub fn cmd_unlock(store: &LocalStore, data_dir: &Path, args: UnlockArgs) -> Result<()> {
     let account = store.require_account()?;
-    let vk = if let Some(vk) = load_vault_key_from_session(data_dir, account.user_id)? {
-        vk
-    } else {
-        let password = obtain_password(
-            args.password.as_deref(),
-            args.password_stdin,
-            "请输入主密码解锁密码库: ",
-            false,
-        )?;
-        let mat = zv_core::crypto::derive_login_material(
-            &password,
-            &account.kdf_salt,
-            &account.kdf,
-            KdfPolicy::Production,
-        )?;
-        unwrap_vault_key_with_master(
-            account.user_id,
-            &mat.master_wrap_key,
-            &account.master_wrapped_vault_key,
-        )?
-    };
+    // 安全策略（NEW-08）：签发或刷新临时会话时必须重新验证主密码，禁止仅凭即将过期的旧 ZV_SESSION 无限免密续期
+    let password = obtain_password(
+        args.password.as_deref(),
+        args.password_stdin,
+        "请输入主密码解锁密码库: ",
+        false,
+    )?;
+    let mat = zv_core::crypto::derive_login_material(
+        &password,
+        &account.kdf_salt,
+        &account.kdf,
+        KdfPolicy::Production,
+    )?;
+    let vk = unwrap_vault_key_with_master(
+        account.user_id,
+        &mat.master_wrap_key,
+        &account.master_wrapped_vault_key,
+    )?;
 
     let session_b64 = create_session(data_dir, account.user_id, &vk, args.ttl)?;
     if args.raw {
@@ -300,14 +305,27 @@ pub async fn cmd_recover(
         .await?;
 
     let kdf = KdfParams::default_production();
-    let (payload, _vk) = recover_and_reset_password(
-        chal.user_id,
-        &recovery_key,
-        &chal.recovery_wrapped_vault_key,
-        &new_pw,
-        kdf,
-        KdfPolicy::Production,
-    )?;
+    let (payload, new_recovery_formatted) = if args.rotate_recovery_key {
+        let (p, _vk, rk) = recover_and_rotate_recovery_key(
+            chal.user_id,
+            &recovery_key,
+            &chal.recovery_wrapped_vault_key,
+            &new_pw,
+            kdf,
+            KdfPolicy::Production,
+        )?;
+        (p, Some(rk))
+    } else {
+        let (p, _vk) = recover_and_reset_password(
+            chal.user_id,
+            &recovery_key,
+            &chal.recovery_wrapped_vault_key,
+            &new_pw,
+            kdf,
+            KdfPolicy::Production,
+        )?;
+        (p, None)
+    };
 
     client
         .recover_complete(&RecoverCompleteReq {
@@ -317,6 +335,8 @@ pub async fn cmd_recover(
             new_kdf_salt: &payload.new_kdf_salt,
             new_auth_verifier: &payload.new_auth_verifier,
             new_master_wrapped_vault_key: &payload.new_master_wrapped_vault_key,
+            new_recovery_auth_verifier: payload.new_recovery_auth_verifier.as_deref(),
+            new_recovery_wrapped_vault_key: payload.new_recovery_wrapped_vault_key.as_ref(),
         })
         .await?;
 
@@ -324,16 +344,23 @@ pub async fn cmd_recover(
     let _ = store.clear_tokens();
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "recovered": true,
-                "email": email,
-                "user_id": chal.user_id
-            }))?
-        );
+        let mut out_val = json!({
+            "recovered": true,
+            "email": email,
+            "user_id": chal.user_id
+        });
+        if let Some(new_rk) = &new_recovery_formatted {
+            out_val["new_recovery_key"] = json!(new_rk);
+        }
+        println!("{}", serde_json::to_string_pretty(&out_val)?);
     } else {
         println!("主密码重置成功！所有旧设备会话已撤销。");
+        if let Some(new_rk) = &new_recovery_formatted {
+            println!();
+            println!("重要提示：旧恢复码已作废，请立即离线保存以下新恢复码（仅此一次展示）：");
+            println!("  {new_rk}");
+            println!();
+        }
         println!("请使用新主密码执行 `zv login --email {email}` 重新登录。");
     }
     Ok(())

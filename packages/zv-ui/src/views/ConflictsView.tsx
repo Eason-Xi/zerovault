@@ -3,7 +3,7 @@ import type {
   DecryptedConflict,
   VaultItem,
 } from '@zerovault/client';
-import { AlertTriangle, CheckCircle2, Menu } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Eye, EyeOff, Menu } from 'lucide-react';
 import { useState } from 'react';
 import { formatDateTime, ITEM_KIND_META } from '../utils/itemHelpers.js';
 
@@ -57,6 +57,11 @@ export function ConflictsView({
   onOpenMobileSidebar: () => void;
 }) {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+
+  const toggleReveal = (key: string) => {
+    setRevealedSecrets((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const handleResolve = async (
     id: string,
@@ -157,14 +162,41 @@ export function ConflictsView({
                           <span className="zv-badge zv-badge-danger">标记删除</span>
                         ) : null}
                       </div>
-                      {localRows.map((r, i) => (
-                        <div key={i} style={{ fontSize: 12.5, padding: '4px 0' }}>
-                          <span style={{ color: 'var(--zv-text-muted)' }}>{r.label}：</span>
-                          <span className={r.sensitive ? 'zv-mono' : ''} style={{ wordBreak: 'break-all' }}>
-                            {r.value}
-                          </span>
-                        </div>
-                      ))}
+                      {localRows.map((r, i) => {
+                        const secretKey = `${conflict.id}:local:${i}`;
+                        const isSecret = Boolean(r.sensitive && r.label === '密码');
+                        const shown = !isSecret || Boolean(revealedSecrets[secretKey]);
+                        return (
+                          <div
+                            key={i}
+                            style={{
+                              fontSize: 12.5,
+                              padding: '4px 0',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span style={{ color: 'var(--zv-text-muted)' }}>{r.label}：</span>
+                            <span className={r.sensitive ? 'zv-mono' : ''} style={{ wordBreak: 'break-all' }}>
+                              {shown ? r.value : '••••••••••••'}
+                            </span>
+                            {isSecret ? (
+                              <button
+                                type="button"
+                                className="zv-btn zv-btn-ghost zv-btn-icon"
+                                style={{ width: 22, height: 22, padding: 0 }}
+                                title={shown ? '隐藏密码' : '显示密码'}
+                                aria-label={shown ? '隐藏密码' : '显示密码'}
+                                onClick={() => toggleReveal(secretKey)}
+                              >
+                                {shown ? <EyeOff size={13} /> : <Eye size={13} />}
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })}
                     </div>
 
                     {/* 远端版本 */}
@@ -187,14 +219,41 @@ export function ConflictsView({
                           远端已删除
                         </div>
                       ) : null}
-                      {remoteRows.map((r, i) => (
-                        <div key={i} style={{ fontSize: 12.5, padding: '4px 0' }}>
-                          <span style={{ color: 'var(--zv-text-muted)' }}>{r.label}：</span>
-                          <span className={r.sensitive ? 'zv-mono' : ''} style={{ wordBreak: 'break-all' }}>
-                            {r.value}
-                          </span>
-                        </div>
-                      ))}
+                      {remoteRows.map((r, i) => {
+                        const secretKey = `${conflict.id}:remote:${i}`;
+                        const isSecret = Boolean(r.sensitive && r.label === '密码');
+                        const shown = !isSecret || Boolean(revealedSecrets[secretKey]);
+                        return (
+                          <div
+                            key={i}
+                            style={{
+                              fontSize: 12.5,
+                              padding: '4px 0',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span style={{ color: 'var(--zv-text-muted)' }}>{r.label}：</span>
+                            <span className={r.sensitive ? 'zv-mono' : ''} style={{ wordBreak: 'break-all' }}>
+                              {shown ? r.value : '••••••••••••'}
+                            </span>
+                            {isSecret ? (
+                              <button
+                                type="button"
+                                className="zv-btn zv-btn-ghost zv-btn-icon"
+                                style={{ width: 22, height: 22, padding: 0 }}
+                                title={shown ? '隐藏密码' : '显示密码'}
+                                aria-label={shown ? '隐藏密码' : '显示密码'}
+                                onClick={() => toggleReveal(secretKey)}
+                              >
+                                {shown ? <EyeOff size={13} /> : <Eye size={13} />}
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 

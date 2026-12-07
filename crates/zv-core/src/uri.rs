@@ -9,6 +9,48 @@ use crate::models::{ItemData, UriMatchMode, VaultItem};
 const MAX_REGEX_LEN: usize = 256;
 const MAX_REGEX_SIZE_BYTES: usize = 64 * 1024;
 
+const NON_HTTP_SCHEMES: &[&str] = &[
+    "javascript",
+    "data",
+    "vbscript",
+    "about",
+    "blob",
+    "file",
+    "mailto",
+    "tel",
+    "chrome",
+    "chrome-extension",
+    "moz-extension",
+    "edge",
+    "view-source",
+    "devtools",
+    "ws",
+    "wss",
+    "ftp",
+];
+
+/// 判断不带 `://` 且非 IPv6 字面量的字符串是否为显式 `host:port[/...]` 形式
+fn looks_like_bare_host_with_port(trimmed: &str) -> bool {
+    let authority = trimmed.split(&['/', '?', '#'][..]).next().unwrap_or(trimmed);
+    let Some((host_part, port_part)) = authority.split_once(':') else {
+        return false;
+    };
+    if host_part.is_empty()
+        || port_part.is_empty()
+        || port_part.len() > 5
+        || host_part.contains('@')
+    {
+        return false;
+    }
+    if NON_HTTP_SCHEMES
+        .iter()
+        .any(|s| host_part.eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+    port_part.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
 fn parse_http_like_url(raw: &str) -> Option<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -17,6 +59,8 @@ fn parse_http_like_url(raw: &str) -> Option<Url> {
 
     let url = if trimmed.contains("://") {
         Url::parse(trimmed).ok()?
+    } else if !trimmed.starts_with('[') && looks_like_bare_host_with_port(trimmed) {
+        Url::parse(&format!("https://{trimmed}")).ok()?
     } else if !trimmed.starts_with('[')
         && trimmed.contains(':')
         && Url::parse(trimmed)
@@ -80,7 +124,31 @@ pub fn match_uri(stored_uri: &str, target_url: &str, mode: UriMatchMode) -> bool
     match mode {
         UriMatchMode::Never => false,
         UriMatchMode::Exact => stored == target,
-        UriMatchMode::StartsWith => target.starts_with(stored),
+        UriMatchMode::StartsWith => {
+            if !target.starts_with(stored) {
+                return false;
+            }
+            // 若存储前缀或目标为带协议 URL，强制校验 scheme + host + port 一致，杜绝 https://bank.com 误匹配 https://bank.com.evil.example
+            if stored.contains("://") || target.contains("://") {
+                let (Some(s_url), Some(t_url)) =
+                    (parse_http_like_url(stored), parse_http_like_url(target))
+                else {
+                    return false;
+                };
+                if s_url.scheme() != t_url.scheme() {
+                    return false;
+                }
+                let (Some(s_host), Some(t_host)) = (s_url.host(), t_url.host()) else {
+                    return false;
+                };
+                if normalized_host_string(s_host) != normalized_host_string(t_host)
+                    || s_url.port_or_known_default() != t_url.port_or_known_default()
+                {
+                    return false;
+                }
+            }
+            true
+        }
         UriMatchMode::Host => {
             let Some(s_url) = parse_http_like_url(stored) else {
                 return false;

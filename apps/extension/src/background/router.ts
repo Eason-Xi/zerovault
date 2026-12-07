@@ -37,6 +37,8 @@ const TRUSTED_EXT_MESSAGE_TYPES = new Set<string>([
   'EXT_UPDATE_PREFERENCES',
   'EXT_FILL_ACTIVE_TAB',
   'EXT_FILL_GENERATED_PASSWORD',
+  'EXT_SCHEDULE_CLIPBOARD_CLEAR',
+  'EXT_ACK_CLIPBOARD_CLEARED',
   'EXT_TOUCH_ACTIVITY',
 ]);
 
@@ -104,6 +106,7 @@ export function createMessageRouter(deps: RouterDependencies) {
             serverUrl: msg.serverUrl,
             email: msg.email,
             masterPassword: msg.masterPassword,
+            registrationCode: msg.registrationCode,
           });
           const activeTab = await deps.getActiveTab();
           const state = await engine.buildStateSnapshot(activeTab);
@@ -208,6 +211,16 @@ export function createMessageRouter(deps: RouterDependencies) {
           }
           await engine.touchActivity();
           return ok({ filled: true });
+        }
+
+        case 'EXT_SCHEDULE_CLIPBOARD_CLEAR': {
+          const scheduled = await engine.scheduleClipboardClear(msg.clearSeconds);
+          return ok({ scheduled });
+        }
+
+        case 'EXT_ACK_CLIPBOARD_CLEARED': {
+          await engine.ackClipboardCleared();
+          return ok({ cleared: true });
         }
 
         case 'EXT_TOUCH_ACTIVITY': {

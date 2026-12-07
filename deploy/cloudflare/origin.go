@@ -21,7 +21,20 @@ func main() {
 	hostname := flag.String("hostname", "", "Cloudflare 公网主机名")
 	web := flag.String("web", "", "生产 PWA 静态目录")
 	backend := flag.String("backend", "http://127.0.0.1:17982", "本机 Axum 地址")
+	proxySecretFile := flag.String("proxy-secret-file", "", "可选：反代至 Axum 的共享鉴权密钥文件")
 	flag.Parse()
+
+	proxySecret := strings.TrimSpace(os.Getenv("ZV_PROXY_SECRET"))
+	if *proxySecretFile != "" {
+		rawSecret, err := os.ReadFile(*proxySecretFile)
+		if err != nil {
+			log.Fatalf("读取 proxy-secret-file 失败: %v", err)
+		}
+		proxySecret = strings.TrimSpace(string(rawSecret))
+	}
+	if proxySecret != "" && len(proxySecret) < 32 {
+		log.Fatal("反代共享密钥长度至少需要 32 字节")
+	}
 	target, err := url.ParseRequestURI(*backend)
 	if err != nil || target.Scheme != "http" || target.Hostname() != "127.0.0.1" {
 		log.Fatal("Axum 地址必须为回环 HTTP 地址")
@@ -43,9 +56,14 @@ func main() {
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.SetURL(target)
 			request.Out.Host = request.In.Host
-			// 只使用 Cloudflare 注入的客户端 IP，不继承访客提供的转发链。
+			// 先彻底清除访客可能携带的转发与内部代理头，仅信任 Cloudflare 注入的客户端 IP。
+			request.Out.Header.Del("X-Forwarded-For")
+			request.Out.Header.Del("X-ZV-Proxy-Secret")
 			if ip := net.ParseIP(request.In.Header.Get("CF-Connecting-IP")); ip != nil {
 				request.Out.Header.Set("X-Forwarded-For", ip.String())
+			}
+			if proxySecret != "" {
+				request.Out.Header.Set("X-ZV-Proxy-Secret", proxySecret)
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
@@ -73,11 +91,20 @@ func main() {
 	if err := compressor.Close(); err != nil {
 		log.Fatal(err)
 	}
+	const webCsp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
 	server := &http.Server{
 		Addr:              *listen,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			isWebSocket := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+			if !isWebSocket {
+				_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+				_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+			}
+
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("X-Frame-Options", "DENY")
@@ -99,7 +126,7 @@ func main() {
 				http.Error(w, "此接口要求 HTTPS", http.StatusForbidden)
 				return
 			}
-			w.Header().Set("Strict-Transport-Security", "max-age=86400")
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 			if r.URL.Path == "/health" || strings.HasPrefix(r.URL.Path, "/api/") {
 				// 保留访问令牌、原始 Origin 和 WebSocket 升级头。
 				w.Header().Del("Cache-Control")
@@ -110,6 +137,7 @@ func main() {
 				proxy.ServeHTTP(w, r)
 				return
 			}
+			w.Header().Set("Content-Security-Policy", webCsp)
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				w.Header().Set("Allow", "GET, HEAD")
 				w.WriteHeader(http.StatusMethodNotAllowed)

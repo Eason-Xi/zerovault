@@ -293,4 +293,30 @@ describe('表单识别与安全填充逻辑', () => {
       (globalThis as { Event?: unknown }).Event = origEvent;
     }
   });
+
+  test('FIN-03: isFillableInput 拦截 opacity:0 与视口外负坐标隐藏诱饵输入框', () => {
+    const transparentTrap = new MockInput({ type: 'password', name: 'password' });
+    expect(
+      isFillableInput(transparentTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '0',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, right: 120, bottom: 32 }),
+      }),
+    ).toBe(false);
+
+    const offscreenTrap = new MockInput({ type: 'password', name: 'password' });
+    expect(
+      isFillableInput(offscreenTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, left: -9999, right: -9879, top: 0, bottom: 32 }),
+      }),
+    ).toBe(false);
+  });
 });

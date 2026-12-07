@@ -20,9 +20,20 @@ cloudflared = shutil.which("cloudflared")
 if not cloudflared or not (runtime / "tunnel.token").is_file():
     raise SystemExit("请先安装 cloudflared 并准备私有隧道令牌文件")
 
+runtime.chmod(0o700)
+(runtime / "tunnel.token").chmod(0o600)
+
 jobs = {
     "server": [str(runtime / "server.sh")],
-    "origin": [str(runtime / "origin"), "-hostname", hostname, "-web", str(runtime / "web")],
+    "origin": [
+        str(runtime / "origin"),
+        "-hostname",
+        hostname,
+        "-web",
+        str(runtime / "web"),
+        "-proxy-secret-file",
+        str(runtime / "proxy-secret"),
+    ],
     "tunnel": [cloudflared, "tunnel", "--no-autoupdate", "--protocol", "quic",
                "--metrics", "127.0.0.1:17983", "run", "--token-file", str(runtime / "tunnel.token")],
 }
@@ -43,8 +54,16 @@ with tempfile.TemporaryDirectory(dir=runtime) as stage_dir:
     for artifact in stage.iterdir():
         artifact.rename(runtime / artifact.name)
 
-(runtime / "registration-code").write_text(secrets.token_urlsafe(48) + "\n")
-(runtime / "server.env").write_text(
+reg_code_file = runtime / "registration-code"
+reg_code_file.write_text(secrets.token_urlsafe(48) + "\n")
+reg_code_file.chmod(0o600)
+
+proxy_secret_file = runtime / "proxy-secret"
+proxy_secret_file.write_text(secrets.token_urlsafe(48) + "\n")
+proxy_secret_file.chmod(0o600)
+
+server_env_file = runtime / "server.env"
+server_env_file.write_text(
     "ZV_ENV=production\n"
     "ZV_BIND=127.0.0.1:17982\n"
     "ZV_DB_PATH=./zerovault.sqlite3\n"
@@ -55,6 +74,7 @@ with tempfile.TemporaryDirectory(dir=runtime) as stage_dir:
     "ZV_ALLOW_REGISTRATION=true\n"
     "ZV_RATE_LIMIT_PER_MIN=30\n"
 )
+server_env_file.chmod(0o600)
 for role, arguments in jobs.items():
     label = labels[role]
     plist = launch_agents / f"{label}.plist"

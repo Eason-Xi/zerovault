@@ -11,8 +11,17 @@ export interface DetectedAuthForm {
 }
 
 export interface FillabilityOptions {
-  getComputedStyleFn?: (el: Element) => Pick<CSSStyleDeclaration, 'display' | 'visibility'>;
-  getRectFn?: (el: Element) => { width: number; height: number };
+  getComputedStyleFn?: (
+    el: Element,
+  ) => Pick<CSSStyleDeclaration, 'display' | 'visibility'> & { opacity?: string };
+  getRectFn?: (el: Element) => {
+    width: number;
+    height: number;
+    left?: number;
+    top?: number;
+    right?: number;
+    bottom?: number;
+  };
 }
 
 const NON_TEXT_INPUT_TYPES = new Set([
@@ -90,13 +99,14 @@ export function isFillableInput(
     if (
       style.display === 'none' ||
       style.visibility === 'hidden' ||
-      style.visibility === 'collapse'
+      style.visibility === 'collapse' ||
+      (style.opacity !== undefined && Number.parseFloat(style.opacity) === 0)
     ) {
       return false;
     }
   }
 
-  const rectFn =
+  const rectFn: NonNullable<FillabilityOptions['getRectFn']> =
     options?.getRectFn ??
     ((node: Element) =>
       typeof node.getBoundingClientRect === 'function'
@@ -105,6 +115,12 @@ export function isFillableInput(
 
   const rect = rectFn(input);
   if (rect.width <= 0 || rect.height <= 0) {
+    return false;
+  }
+  if (
+    (typeof rect.right === 'number' && rect.right <= 0) ||
+    (typeof rect.bottom === 'number' && rect.bottom <= 0)
+  ) {
     return false;
   }
 

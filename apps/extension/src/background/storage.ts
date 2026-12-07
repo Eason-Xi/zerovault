@@ -10,6 +10,7 @@ import {
 import {
   DEFAULT_EXTENSION_PREFERENCES,
   type ExtensionPreferences,
+  SESSION_CLIPBOARD_KEY,
   SESSION_STORAGE_KEY,
   STORAGE_KEYS,
 } from '../shared/constants.js';
@@ -309,6 +310,7 @@ export class ChromeStorageProvider implements StorageProvider {
 export class SessionVaultKeyStore {
   private readonly area: SessionStorageAreaLike | null;
   private initialized = false;
+  private accessTrusted = false;
 
   constructor(area?: SessionStorageAreaLike | null) {
     if (area !== undefined) {
@@ -321,26 +323,45 @@ export class SessionVaultKeyStore {
   }
 
   async init(): Promise<void> {
-    if (this.initialized || !this.area) {
+    if (this.initialized) {
       return;
     }
     this.initialized = true;
-    if (typeof this.area.setAccessLevel === 'function') {
-      await this.area
-        .setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-        .catch(() => {});
+    if (!this.area) {
+      this.accessTrusted = false;
+      return;
     }
+    if (typeof this.area.setAccessLevel === 'function') {
+      try {
+        await this.area.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+        this.accessTrusted = true;
+      } catch {
+        // 若拒绝设置 TRUSTED_CONTEXTS，降级为仅内存态，严禁向潜在不可信上下文暴露 VaultKey
+        this.accessTrusted = false;
+      }
+    } else {
+      const isChromiumSession =
+        typeof chrome !== 'undefined' &&
+        chrome.storage?.session === this.area &&
+        typeof navigator !== 'undefined' &&
+        !/Firefox\//i.test(navigator.userAgent);
+      this.accessTrusted = !isChromiumSession;
+    }
+  }
+
+  isAccessTrusted(): boolean {
+    return this.accessTrusted;
   }
 
   async save(state: SessionLockState): Promise<void> {
     await this.init();
-    if (!this.area) return;
+    if (!this.area || !this.accessTrusted) return;
     await this.area.set({ [SESSION_STORAGE_KEY]: clone(state) });
   }
 
   async load(): Promise<SessionLockState | null> {
     await this.init();
-    if (!this.area) return null;
+    if (!this.area || !this.accessTrusted) return null;
     const data = await this.area.get(SESSION_STORAGE_KEY);
     const val = data[SESSION_STORAGE_KEY];
     if (!val || typeof val !== 'object') {
@@ -368,5 +389,25 @@ export class SessionVaultKeyStore {
     await this.init();
     if (!this.area) return;
     await this.area.remove(SESSION_STORAGE_KEY);
+  }
+
+  async saveClipboardClearAt(clearAt: number): Promise<void> {
+    await this.init();
+    if (!this.area || !this.accessTrusted) return;
+    await this.area.set({ [SESSION_CLIPBOARD_KEY]: { clearAt } });
+  }
+
+  async loadClipboardClearAt(): Promise<number | null> {
+    await this.init();
+    if (!this.area || !this.accessTrusted) return null;
+    const data = await this.area.get(SESSION_CLIPBOARD_KEY);
+    const raw = data[SESSION_CLIPBOARD_KEY] as { clearAt?: unknown } | undefined;
+    return typeof raw?.clearAt === 'number' ? raw.clearAt : null;
+  }
+
+  async clearClipboardState(): Promise<void> {
+    await this.init();
+    if (!this.area) return;
+    await this.area.remove(SESSION_CLIPBOARD_KEY);
   }
 }
