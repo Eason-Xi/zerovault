@@ -1126,6 +1126,16 @@ mod tests {
             .unwrap();
             assert!(rotated_rec.recovery_key_formatted.starts_with("ZV1-"));
             assert!(guard.resolve(&handle, Uuid::new_v4()).is_err());
+            let recovery = prepare_rotate_recovery_impl(
+                &guard,
+                PrepareRotateRecoveryRequest {
+                    user_id: user,
+                    vault_key_b64: handle.clone(),
+                    auth_verifier: login2.auth_verifier.clone(),
+                },
+            )
+            .unwrap();
+            assert!(recovery.recovery_key_formatted.starts_with("ZV1-"));
             guard.clear();
             assert!(!guard.is_unlocked());
             assert!(guard.resolve(&handle, user).is_err());
