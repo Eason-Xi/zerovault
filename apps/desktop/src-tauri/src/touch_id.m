@@ -101,13 +101,15 @@ OSStatus zv_touch_status(const char *scope, bool *configured) {
     @autoreleasepool {
         NSData *saved = nil;
         OSStatus status = attributes(scope, &saved);
-        *configured = status == errSecSuccess;
-        if (status != errSecSuccess && status != errSecItemNotFound) return status;
+        // 系统可能对受保护条目的属性查询也要求交互。这里只显示可尝试的入口，
+        // 后续必须由交互式 SecItemCopyMatching 成功通过当前指纹集合 ACL 才能读取。
+        BOOL metadataAvailable = status == errSecSuccess;
+        *configured = metadataAvailable || status == errSecInteractionNotAllowed;
+        if (!*configured && status != errSecItemNotFound) return status;
         LAContext *ctx = context(NO);
         status = available(ctx);
         if (status != errSecSuccess) return status;
-        NSData *current = enrollmentState(ctx);
-        if (*configured && ![saved isEqualToData:current]) return ZVChanged;
+        if (metadataAvailable && ![saved isEqualToData:enrollmentState(ctx)]) return ZVChanged;
         return errSecSuccess;
     }
 }

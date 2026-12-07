@@ -55,7 +55,7 @@ export function LocalUnlockSettings({ adapter }: { adapter: LocalUnlockAdapter }
       {status ? (
         <>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="zv-btn" disabled={busy || status.touchState !== 'ready'}
+            <button type="button" className="zv-btn" disabled={busy || (status.touchState !== 'ready' && status.touchState !== 'reenroll')}
               onClick={() => setMethod('touch_id')}>
               {status.touchConfigured ? '重新开启 Touch ID' : '开启 Touch ID'}
             </button>

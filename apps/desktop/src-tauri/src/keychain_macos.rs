@@ -60,7 +60,11 @@ fn check_status(status: i32) -> DesktopResult<()> {
         -128 => ("LOCAL_UNLOCK_RETRY", "已取消 Touch ID，可重试或使用主密码"),
         -25293 => (
             "LOCAL_UNLOCK_RETRY",
-            "Touch ID 验证失败，可重试或使用主密码",
+            "Touch ID 验证失败或凭据已失效，请重试，或使用主密码后重新开启 Touch ID",
+        ),
+        -25308 => (
+            "LOCAL_UNLOCK_RETRY",
+            "系统当前无法进行 Touch ID 验证，请重试或使用主密码",
         ),
         -91003 => (
             "LOCAL_UNLOCK_RETRY",
