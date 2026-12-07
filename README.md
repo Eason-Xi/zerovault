@@ -17,6 +17,7 @@
 > - [HTTP & WebSocket API 契约](docs/API_SPEC.md)
 > - [Stage 1 独立安全审计报告](docs/SECURITY_AUDIT_S1.md)
 > - [Stage 1 安全审计修复台账](docs/SECURITY_AUDIT_S1_FIXES.md)
+> - [Stage 3B 全栈最终安全复审报告](docs/SECURITY_AUDIT_FINAL.md)
 
 ---
 
