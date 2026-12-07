@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZeroVault</string>
+    <string name="autofill_service_label">ZeroVault 密码库自动填充</string>
+    <string name="autofill_unlock_title">解锁 ZeroVault 以自动填充</string>
+    <string name="autofill_unlock_subtitle">验证指纹、PIN 或主密码</string>
+</resources>

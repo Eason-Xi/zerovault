@@ -1,0 +1,38 @@
+[workspace]
+
+[package]
+name = "zv-android-jni"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "ZeroVault Android 原生 JNI 零知识密码学与本地业务桥接层"
+
+[lib]
+name = "zv_android_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 直接复用纯 Rust 零知识密码学核心（生产模式严禁开启 insecure-test-kdf）
+zv-core = { path = "../../../crates/zv-core" }
+
+# Android JNI 桥接
+jni = "0.21"
+csv = "1"
+
+# 序列化、标识与内存安全
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+data-encoding = "2.6"
+hex = "0.4"
+zv-core = { path = "../../../crates/zv-core", features = ["deterministic-test-vectors"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

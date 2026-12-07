@@ -1,0 +1,22 @@
+# 构建产物与缓存
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+.local-sdk/
+.local-gradle/
+
+# Rust 构建产物与编译出的原生动态库（Cargo.lock 保留纳入版本控制！）
+rust/target/
+app/src/main/jniLibs/
+
+# 签名密钥与安装包（严禁入库！）
+*.keystore
+*.jks
+*.apk
+*.aab
+keystore.properties
