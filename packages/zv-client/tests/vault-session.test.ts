@@ -281,12 +281,15 @@ describe('VaultSession 状态机、内存清理、离线解锁与剪贴板倒计
 test('锁定期间拒绝旧原生授权，空闲锁定销毁当前会话句柄', async () => {
   const crypto = await WasmCryptoProvider.create();
   const storage = new MemoryStorage();
-  const serverUrl = 'http://127.0.0.1:8080';
+  const serverUrl = 'http://mock-server';
   const session = new VaultSession({
     crypto,
     storage,
     defaultServerUrl: serverUrl,
     clearNativeSession: async () => {},
+    webSocketFactory: () => {
+      throw new Error('此状态机测试不建立 WebSocket');
+    },
     fetchFn: async (input, init) => {
       if (String(input).endsWith('/auth/register')) {
         return jsonRes(201, {
