@@ -6,7 +6,9 @@
   "workspaces": [
     "packages/zv-client",
     "packages/zv-ui",
-    "apps/*"
+    "apps/desktop",
+    "apps/extension",
+    "apps/web"
   ],
   "scripts": {
     "build:wasm": "./scripts/build-wasm.sh",
