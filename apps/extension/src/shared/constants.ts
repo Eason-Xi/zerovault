@@ -36,7 +36,21 @@ export const COMMAND_IDS = {
   LOCK_VAULT: 'lock-vault',
 } as const;
 
-export const DEFAULT_SERVER_URL = 'http://127.0.0.1:8080';
+/** Offscreen 剪贴板文档相对路径（仅 Chromium 使用） */
+export const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
+
+/** 支持在构建期通过 VITE_DEFAULT_SERVER_URL 注入默认服务端地址 */
+function resolveDefaultServerUrl(): string {
+  const injected =
+    typeof import.meta !== 'undefined'
+      ? (import.meta as { env?: Record<string, string | undefined> }).env
+          ?.VITE_DEFAULT_SERVER_URL
+      : undefined;
+  const trimmed = typeof injected === 'string' ? injected.trim().replace(/\/+$/, '') : '';
+  return trimmed || 'http://127.0.0.1:8080';
+}
+
+export const DEFAULT_SERVER_URL = resolveDefaultServerUrl();
 
 /** 浏览器扩展专属偏好设置 */
 export interface ExtensionPreferences {
@@ -46,10 +60,13 @@ export interface ExtensionPreferences {
   enableSavePrompt: boolean;
   /** 排除自动填充与保存提示的域名黑名单（小写规范化域名） */
   excludedDomains: string[];
+  /** 用户显式确认明文 HTTP 风险的非回环服务端 Origin（切回 HTTPS 或退出登录时自动清除） */
+  confirmedInsecureServerOrigin?: string | null;
 }
 
 export const DEFAULT_EXTENSION_PREFERENCES: ExtensionPreferences = {
   enableInlineAutofill: true,
   enableSavePrompt: true,
   excludedDomains: [],
+  confirmedInsecureServerOrigin: null,
 };

@@ -13,7 +13,11 @@ export interface DetectedAuthForm {
 export interface FillabilityOptions {
   getComputedStyleFn?: (
     el: Element,
-  ) => Pick<CSSStyleDeclaration, 'display' | 'visibility'> & { opacity?: string };
+  ) => Pick<CSSStyleDeclaration, 'display' | 'visibility'> & {
+    opacity?: string;
+    clip?: string;
+    clipPath?: string;
+  };
   getRectFn?: (el: Element) => {
     width: number;
     height: number;
@@ -22,6 +26,7 @@ export interface FillabilityOptions {
     right?: number;
     bottom?: number;
   };
+  getScrollOffsetFn?: () => { scrollX: number; scrollY: number };
 }
 
 const NON_TEXT_INPUT_TYPES = new Set([
@@ -67,7 +72,86 @@ function getAttrDescriptor(input: HTMLInputElement): string {
 }
 
 /**
- * 判定输入框是否安全可填充（严格跳过 disabled / readonly / hidden / 不可见 / 宽高为 0）
+ * 检测常见 CSS 视觉裁剪隐藏（如 sr-only 使用的 clip: rect(0, 0, 0, 0) / clip-path: inset(50%)）
+ */
+function isClipHidden(clipRaw?: string, clipPathRaw?: string): boolean {
+  const clip = (clipRaw ?? '').trim().toLowerCase();
+  if (clip && clip !== 'auto' && clip !== 'none') {
+    const rectMatch = clip.match(
+      /^rect\(\s*([^,\s]+)[,\s]+([^,\s]+)[,\s]+([^,\s]+)[,\s]+([^,\s]+)\s*\)$/i,
+    );
+    if (rectMatch) {
+      const top = Number.parseFloat(rectMatch[1]!);
+      const right = Number.parseFloat(rectMatch[2]!);
+      const bottom = Number.parseFloat(rectMatch[3]!);
+      const left = Number.parseFloat(rectMatch[4]!);
+      if (
+        Number.isFinite(top) &&
+        Number.isFinite(right) &&
+        Number.isFinite(bottom) &&
+        Number.isFinite(left) &&
+        (bottom <= top || right <= left)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  const clipPath = (clipPathRaw ?? '').trim().toLowerCase();
+  if (clipPath && clipPath !== 'none') {
+    const insetMatch = clipPath.match(/^inset\(\s*([^)]+)\)/i);
+    if (insetMatch) {
+      // 去掉 round ... 半径后缀，仅保留 1~4 个裁剪边值
+      const edgePart = insetMatch[1]!.split(/\bround\b/i)[0]?.trim() ?? '';
+      const tokens = edgePart.split(/\s+/).filter(Boolean);
+      if (tokens.length >= 1 && tokens.length <= 4) {
+        const parsePercent = (tok: string): number | null =>
+          tok.endsWith('%') ? Number.parseFloat(tok) : null;
+        const [tTok, rTok, bTok, lTok] = [
+          tokens[0]!,
+          tokens[1] ?? tokens[0]!,
+          tokens[2] ?? tokens[0]!,
+          tokens[3] ?? tokens[1] ?? tokens[0]!,
+        ];
+        const t = parsePercent(tTok);
+        const r = parsePercent(rTok);
+        const b = parsePercent(bTok);
+        const l = parsePercent(lTok);
+        if (
+          (t !== null && b !== null && t + b >= 100) ||
+          (l !== null && r !== null && l + r >= 100) ||
+          t === 100 ||
+          r === 100 ||
+          b === 100 ||
+          l === 100
+        ) {
+          return true;
+        }
+      }
+    }
+
+    if (/^circle\(\s*0(?:px|%|em|rem|vw|vh)?(?:\s+at\b|\s*\))/i.test(clipPath)) {
+      return true;
+    }
+    if (/^ellipse\(\s*0(?:px|%|em|rem|vw|vh)?\b/i.test(clipPath)) {
+      return true;
+    }
+    if (/^polygon\(\s*(?:0(?:px|%)?\s+0(?:px|%)?\s*,?\s*)+\)$/i.test(clipPath)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 判定输入框是否安全可填充（FIN-03）：
+ * 1. 跳过 disabled / readonly / hidden / aria-hidden="true" / 非文本类型；
+ * 2. 跳过 display:none / visibility:hidden|collapse / opacity:0 / CSS clip & clip-path 隐藏；
+ * 3. 跳过宽高 <= 0 以及移出文档可见区域的负坐标离屏诱饵框；
+ *    设计权衡：结合 window.scrollX / window.scrollY 将视口坐标换算为文档绝对坐标，
+ *    仅拦截 docRight <= 0 || docBottom <= 0 || docLeft < -100 || docTop < -100 的离屏诱饵，
+ *    绝不误伤用户需要向下滚动或已向下滚动经过的正常长表单输入框。
  */
 export function isFillableInput(
   el: Element | null | undefined,
@@ -96,11 +180,13 @@ export function isFillableInput(
 
   if (styleFn) {
     const style = styleFn(input);
+    const parsedOpacity = Number.parseFloat(style.opacity || '1');
     if (
       style.display === 'none' ||
       style.visibility === 'hidden' ||
       style.visibility === 'collapse' ||
-      (style.opacity !== undefined && Number.parseFloat(style.opacity) === 0)
+      parsedOpacity === 0 ||
+      isClipHidden(style.clip, style.clipPath)
     ) {
       return false;
     }
@@ -117,9 +203,34 @@ export function isFillableInput(
   if (rect.width <= 0 || rect.height <= 0) {
     return false;
   }
+
+  const scroll = options?.getScrollOffsetFn
+    ? options.getScrollOffsetFn()
+    : {
+        scrollX: typeof window !== 'undefined' ? (window.scrollX ?? 0) : 0,
+        scrollY: typeof window !== 'undefined' ? (window.scrollY ?? 0) : 0,
+      };
+
+  const docLeft = typeof rect.left === 'number' ? rect.left + scroll.scrollX : undefined;
+  const docTop = typeof rect.top === 'number' ? rect.top + scroll.scrollY : undefined;
+  const docRight =
+    typeof rect.right === 'number'
+      ? rect.right + scroll.scrollX
+      : docLeft !== undefined
+        ? docLeft + rect.width
+        : undefined;
+  const docBottom =
+    typeof rect.bottom === 'number'
+      ? rect.bottom + scroll.scrollY
+      : docTop !== undefined
+        ? docTop + rect.height
+        : undefined;
+
   if (
-    (typeof rect.right === 'number' && rect.right <= 0) ||
-    (typeof rect.bottom === 'number' && rect.bottom <= 0)
+    (docRight !== undefined && docRight <= 0) ||
+    (docBottom !== undefined && docBottom <= 0) ||
+    (docLeft !== undefined && docLeft < -100) ||
+    (docTop !== undefined && docTop < -100)
   ) {
     return false;
   }

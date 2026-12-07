@@ -1,12 +1,15 @@
 import { formatErrorMessage } from '@zerovault/client';
 import { AlertTriangle, CheckCircle2, Copy, KeyRound, Server, Shield } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
+import { isInsecureRemoteHttpUrl } from '../../background/security.js';
+import { sha256Hex } from '../../shared/clipboard-crypto.js';
 import { sendExtensionMessage } from '../../shared/rpc.js';
 import type { ExtensionStateSnapshot } from '../../types/messages.js';
 
 export interface AuthViewProps {
   initialServerUrl: string;
   sessionNotice: string | null;
+  clipboardClearSeconds?: number;
   onAuthenticated: (state: ExtensionStateSnapshot) => void;
   onOpenOptions: () => void;
 }
@@ -14,11 +17,13 @@ export interface AuthViewProps {
 export function AuthView({
   initialServerUrl,
   sessionNotice,
+  clipboardClearSeconds = 30,
   onAuthenticated,
   onOpenOptions,
 }: AuthViewProps) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [serverUrl, setServerUrl] = useState(initialServerUrl);
+  const [confirmedInsecureHttp, setConfirmedInsecureHttp] = useState(false);
   const [email, setEmail] = useState('');
   const [masterPassword, setMasterPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -32,13 +37,21 @@ export function AuthView({
   } | null>(null);
   const [copiedRecovery, setCopiedRecovery] = useState(false);
 
+  const isInsecureRemote = isInsecureRemoteHttpUrl(serverUrl);
+  const effectiveClearSecs = clipboardClearSeconds > 0 ? clipboardClearSeconds : 30;
+
   const handleCheckHealth = async () => {
+    if (isInsecureRemote && !confirmedInsecureHttp) {
+      setError('检测到非 HTTPS 远程地址，请先勾选下方风险确认或改用 HTTPS');
+      return;
+    }
     setHealthText('检测中…');
     setError(null);
     try {
       const res = await sendExtensionMessage({
         type: 'EXT_CHECK_HEALTH',
         serverUrl,
+        ...(isInsecureRemote ? { allowInsecureHttp: true } : {}),
       });
       setHealthText(`已连通 (${res.status} · v${res.version})`);
     } catch (err) {
@@ -53,6 +66,11 @@ export function AuthView({
 
     if (!serverUrl.trim() || !email.trim() || !masterPassword) {
       setError('请完整填写服务端地址、邮箱和主密码');
+      return;
+    }
+
+    if (isInsecureRemote && !confirmedInsecureHttp) {
+      setError('检测到非 HTTPS 远程地址，请先勾选下方明文 HTTP 风险确认或改用 HTTPS');
       return;
     }
 
@@ -75,6 +93,7 @@ export function AuthView({
           serverUrl: serverUrl.trim(),
           email: email.trim(),
           masterPassword,
+          ...(isInsecureRemote ? { allowInsecureHttp: true } : {}),
         });
         onAuthenticated(nextState);
       } else {
@@ -84,6 +103,7 @@ export function AuthView({
           email: email.trim(),
           masterPassword,
           ...(registrationCode.trim() ? { registrationCode: registrationCode.trim() } : {}),
+          ...(isInsecureRemote ? { allowInsecureHttp: true } : {}),
         });
         setRecoveryModal({
           recoveryKey: res.recoveryKeyFormatted,
@@ -130,19 +150,24 @@ export function AuthView({
                 className="zv-btn"
                 style={{ flex: 1 }}
                 onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(recoveryModal.recoveryKey)
-                    .then(() => {
-                      setCopiedRecovery(true);
-                      void sendExtensionMessage({
-                        type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR',
-                        clearSeconds: 30,
-                      }).catch(() => {});
-                    });
+                  void (async () => {
+                    if (!navigator.clipboard?.writeText) return;
+                    await navigator.clipboard.writeText(recoveryModal.recoveryKey);
+                    const digestHex = await sha256Hex(recoveryModal.recoveryKey);
+                    setCopiedRecovery(true);
+                    await sendExtensionMessage({
+                      type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR',
+                      clearSeconds: effectiveClearSecs,
+                      digestHex,
+                      label: '恢复码',
+                    }).catch(() => {});
+                  })();
                 }}
               >
                 <Copy size={14} />
-                {copiedRecovery ? '已复制恢复码' : '复制恢复码'}
+                {copiedRecovery
+                  ? `已复制（${effectiveClearSecs}s 后后台清空）`
+                  : '复制恢复码'}
               </button>
               <button
                 type="button"
@@ -226,21 +251,62 @@ export function AuthView({
               <input
                 className="zv-input"
                 type="url"
-                placeholder="http://127.0.0.1:8080"
+                placeholder="https://zerovault.example.com"
                 value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
+                onChange={(e) => {
+                  setServerUrl(e.target.value);
+                  setConfirmedInsecureHttp(false);
+                }}
                 required
               />
               <button
                 type="button"
                 className="zv-btn"
                 title="检测服务端连通性"
+                disabled={isInsecureRemote && !confirmedInsecureHttp}
                 onClick={() => void handleCheckHealth()}
               >
                 <Server size={14} />
                 测试
               </button>
             </div>
+            {isInsecureRemote ? (
+              <div
+                style={{
+                  marginTop: 6,
+                  padding: '8px 10px',
+                  borderRadius: 'var(--zv-radius-sm)',
+                  background: 'var(--zv-warn-soft)',
+                  border: '1px solid var(--zv-warn)',
+                  color: 'var(--zv-warn)',
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <span>
+                  警告：非 HTTPS 远程地址存在明文 HTTP 传输风险，建议优先使用 HTTPS。
+                </span>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    cursor: 'pointer',
+                    color: 'var(--zv-text)',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={confirmedInsecureHttp}
+                    onChange={(e) => setConfirmedInsecureHttp(e.target.checked)}
+                  />
+                  <span>我已确认明文 HTTP 传输风险</span>
+                </label>
+              </div>
+            ) : null}
             {healthText ? (
               <div style={{ marginTop: 4, fontSize: 11.5, color: 'var(--zv-success)' }}>
                 {healthText}

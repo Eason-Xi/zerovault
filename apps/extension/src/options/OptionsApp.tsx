@@ -1,5 +1,6 @@
 import { formatErrorMessage, type ThemePreference } from '@zerovault/client';
 import {
+  AlertTriangle,
   Ban,
   CheckCircle2,
   Clock,
@@ -16,7 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
-import { normalizeExcludedDomain } from '../background/security.js';
+import { isInsecureRemoteHttpUrl, normalizeExcludedDomain } from '../background/security.js';
 import { sendExtensionMessage } from '../shared/rpc.js';
 import { applyThemePreference } from '../shared/theme.js';
 import type {
@@ -27,6 +28,7 @@ import type {
 export function OptionsApp() {
   const [state, setState] = useState<ExtensionStateSnapshot | null>(null);
   const [serverUrl, setServerUrl] = useState('');
+  const [confirmedInsecureHttp, setConfirmedInsecureHttp] = useState(false);
   const [domainInput, setDomainInput] = useState('');
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -36,6 +38,7 @@ export function OptionsApp() {
     const snap = await sendExtensionMessage({ type: 'EXT_GET_STATE' });
     setState(snap);
     setServerUrl(snap.serverUrl);
+    setConfirmedInsecureHttp(false);
     applyThemePreference(snap.preferences.theme);
   }, []);
 
@@ -48,15 +51,30 @@ export function OptionsApp() {
   const showOk = (text: string) => setNotice({ type: 'ok', text });
   const showErr = (text: string) => setNotice({ type: 'err', text });
 
+  const isInsecureRemote = !state?.account && isInsecureRemoteHttpUrl(serverUrl);
+
   const handleSaveServerUrl = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (state?.account) {
+      showErr('已登录状态下如需切换服务器，请先退出登录');
+      return;
+    }
+    if (isInsecureRemote && !confirmedInsecureHttp) {
+      showErr('该远程地址使用明文 HTTP，请先勾选下方风险确认或改用 HTTPS 地址');
+      return;
+    }
     setBusy(true);
     setHealthStatus(null);
     try {
-      await sendExtensionMessage({ type: 'EXT_SET_SERVER_URL', serverUrl });
+      await sendExtensionMessage({
+        type: 'EXT_SET_SERVER_URL',
+        serverUrl,
+        ...(isInsecureRemote ? { allowInsecureHttp: true } : {}),
+      });
       const health = await sendExtensionMessage({
         type: 'EXT_CHECK_HEALTH',
         serverUrl,
+        ...(isInsecureRemote ? { allowInsecureHttp: true } : {}),
       });
       setHealthStatus(`服务端在线 (${health.status} · v${health.version})`);
       await loadState();
@@ -203,16 +221,24 @@ export function OptionsApp() {
           <input
             className="zv-input"
             type="url"
-            placeholder="http://127.0.0.1:8080"
+            placeholder="https://zerovault.example.com"
             value={serverUrl}
-            onChange={(e) => setServerUrl(e.target.value)}
+            onChange={(e) => {
+              setServerUrl(e.target.value);
+              setConfirmedInsecureHttp(false);
+            }}
+            readOnly={Boolean(state.account)}
             disabled={busy || Boolean(state.account)}
             required
           />
           <button
             type="submit"
             className="zv-btn zv-btn-primary"
-            disabled={busy || Boolean(state.account)}
+            disabled={
+              busy ||
+              Boolean(state.account) ||
+              (isInsecureRemote && !confirmedInsecureHttp)
+            }
           >
             保存并测试连通
           </button>
@@ -220,7 +246,47 @@ export function OptionsApp() {
 
         {state.account ? (
           <div style={{ fontSize: 12, color: 'var(--zv-text-muted)' }}>
-            已登录账户时服务端地址已锁定；如需切换服务器，请先退出当前账户。
+            已登录状态下如需切换服务器，请先退出登录。
+          </div>
+        ) : null}
+
+        {isInsecureRemote ? (
+          <div
+            style={{
+              background: 'var(--zv-warn-soft)',
+              border: '1px solid var(--zv-warn)',
+              borderRadius: 'var(--zv-radius-md)',
+              padding: '10px 12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              fontSize: 12,
+              color: 'var(--zv-warn)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, lineHeight: 1.5 }}>
+              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>
+                检测到非 HTTPS 且非本地回环（localhost / 127.0.0.1 / [::1]）的服务端地址。使用明文 HTTP
+                传输可能暴露同步元数据与会话令牌，请优先配置 HTTPS。
+              </span>
+            </div>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                cursor: 'pointer',
+                color: 'var(--zv-text)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={confirmedInsecureHttp}
+                onChange={(e) => setConfirmedInsecureHttp(e.target.checked)}
+              />
+              <span>我已知晓明文 HTTP 传输风险，仍确认连接该非加密地址</span>
+            </label>
           </div>
         ) : null}
 

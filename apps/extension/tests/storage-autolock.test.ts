@@ -177,10 +177,68 @@ describe('ChromeStorageProvider 与自动锁定安全生命周期', () => {
     expect(engine2.inspectVaultKeyBufferForTesting()).toBeNull();
     expect(await sessionStore.load()).toBeNull();
 
-    // FIN-01 & NEW-03: 已登录状态下禁止篡改 serverUrl，且默认拒绝非回环明文 http://
+    // FIN-01: 已登录状态下（无论地址是否变更）均在首行守门禁止修改 serverUrl
     await expect(
       engine2.setServerUrl('https://evil-collector.example.com'),
-    ).rejects.toThrow('退出当前账户');
+    ).rejects.toThrow('请先退出当前账户后再修改服务端地址');
+    await expect(
+      engine2.setServerUrl('http://127.0.0.1:8080'),
+    ).rejects.toThrow('请先退出当前账户后再修改服务端地址');
+
+    // FIN-01: 未登录态配置非 HTTPS 非回环地址必须显式确认明文风险
+    const unauthEngine = new ExtensionVaultEngine({
+      crypto,
+      storage: new ChromeStorageProvider(createMemoryStorageArea()),
+      sessionStore: new SessionVaultKeyStore(createMemorySessionArea()),
+      alarms: createMockAlarms(),
+    });
+    await unauthEngine.ensureReady();
+    await expect(
+      unauthEngine.setServerUrl('http://192.168.10.2:8080'),
+    ).rejects.toThrow('非 HTTPS');
+    await expect(
+      unauthEngine.setServerUrl('http://127.0.0.1:8080'),
+    ).resolves.toBe('http://127.0.0.1:8080');
+    await expect(
+      unauthEngine.setServerUrl('http://localhost:8080'),
+    ).resolves.toBe('http://localhost:8080');
+    await expect(
+      unauthEngine.setServerUrl('http://[::1]:8080'),
+    ).resolves.toBe('http://[::1]:8080');
+    await expect(
+      unauthEngine.setServerUrl('https://zerovault.aiwfg.cc/'),
+    ).resolves.toBe('https://zerovault.aiwfg.cc');
+    // 显式确认明文 HTTP 风险后允许保存，切回 HTTPS 后清除确认标记
+    await expect(
+      unauthEngine.setServerUrl('http://192.168.10.2:8080/', { allowInsecureHttp: true }),
+    ).resolves.toBe('http://192.168.10.2:8080');
+    expect(
+      (await unauthEngine.storage.getExtensionPreferences()).confirmedInsecureServerOrigin,
+    ).toBe('http://192.168.10.2:8080');
+    await unauthEngine.setServerUrl('https://zerovault.aiwfg.cc');
+    expect(
+      (await unauthEngine.storage.getExtensionPreferences()).confirmedInsecureServerOrigin,
+    ).toBeNull();
+
+    // FIN-06: 冷启动发现 sessionState.userId !== storedAccount.userId 时自动清理孤立会话键
+    const orphanSessionArea = createMemorySessionArea();
+    const orphanSessionStore = new SessionVaultKeyStore(orphanSessionArea);
+    await orphanSessionStore.save({
+      userId: 'other-user-orphan-id',
+      vaultKeyB64: prepared.vault_key_b64,
+      unlockedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      lockAt: Date.now() + 60_000,
+    });
+    const engineOrphan = new ExtensionVaultEngine({
+      crypto,
+      storage,
+      sessionStore: orphanSessionStore,
+      alarms,
+    });
+    await engineOrphan.ensureReady();
+    expect(engineOrphan.getStatus()).toBe('locked');
+    expect(await orphanSessionStore.load()).toBeNull();
 
     // NEW-07: 当 session.setAccessLevel 失败时，拒绝向 storage.session 写入明文密钥
     const untrustedBase = createMemoryStorageArea();

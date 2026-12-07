@@ -23,12 +23,25 @@ declare namespace chrome {
       message?: string;
     }
 
+    interface ContextFilter {
+      contextTypes?: string[];
+      documentUrls?: string[];
+    }
+
+    interface ExtensionContext {
+      contextType: string;
+      documentUrl?: string;
+    }
+
     const id: string;
     const lastError: LastError | undefined;
 
     function getURL(path: string): string;
     function openOptionsPage(): Promise<void>;
     function sendMessage<M = unknown, R = unknown>(message: M): Promise<R>;
+    const getContexts:
+      | ((filter: ContextFilter) => Promise<ExtensionContext[]>)
+      | undefined;
 
     const onMessage: {
       addListener(
@@ -211,5 +224,19 @@ declare namespace chrome {
     const onCommand: {
       addListener(callback: (command: string, tab?: chrome.tabs.Tab) => void): void;
     };
+  }
+
+  namespace offscreen {
+    type Reason = 'CLIPBOARD' | 'DOM_PARSER' | 'DOM_SCRAPING' | 'WORKERS';
+
+    interface CreateParameters {
+      url: string;
+      reasons: Reason[];
+      justification: string;
+    }
+
+    function createDocument(parameters: CreateParameters): Promise<void>;
+    function closeDocument(): Promise<void>;
+    const hasDocument: (() => Promise<boolean>) | undefined;
   }
 }

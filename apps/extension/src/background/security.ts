@@ -1,4 +1,9 @@
-import type { CryptoProvider, LoginUri, VaultItem } from '@zerovault/client';
+import {
+  type CryptoProvider,
+  isLoopbackHostname,
+  type LoginUri,
+  type VaultItem,
+} from '@zerovault/client';
 
 export interface ParsedTargetUrl {
   raw: string;
@@ -40,15 +45,29 @@ const BLOCKED_SCHEMES = new Set([
   'vbscript:',
 ]);
 
+function normalizeExtensionBaseUrl(rawBaseUrl: string): string {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) return '';
+  if (!trimmed.startsWith('chrome-extension://') && !trimmed.startsWith('moz-extension://')) {
+    return '';
+  }
+  if (trimmed.includes('://null')) {
+    return '';
+  }
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
 /**
  * 校验消息发送方身份：
  * 1. 必须满足 sender.id === runtimeId
- * 2. 若 requireExtensionPage 为 true，必须来自本扩展自身受信任扩展页（chrome-extension:// 或 moz-extension://）
+ * 2. 若 requireExtensionPage 为 true，统一基于精确扩展 baseUrl（chrome.runtime.getURL('')）
+ *    前缀比对，禁止泛化 moz-extension:// 前缀放行（FIN-06）。
  */
 export function assertTrustedSender(
   sender: chrome.runtime.MessageSender,
   runtimeId: string,
   requireExtensionPage: boolean,
+  extensionBaseUrl?: string,
 ): SenderVerifyResult {
   if (!runtimeId || sender.id !== runtimeId) {
     return {
@@ -59,15 +78,16 @@ export function assertTrustedSender(
   }
 
   const senderUrl = typeof sender.url === 'string' ? sender.url : '';
-  const runtimeBaseUrl =
-    typeof chrome !== 'undefined' && typeof chrome.runtime?.getURL === 'function'
-      ? chrome.runtime.getURL('')
-      : '';
-  const isChromeExtPage = senderUrl.startsWith(`chrome-extension://${runtimeId}/`);
-  const isFirefoxExtPage = runtimeBaseUrl.startsWith('moz-extension://')
-    ? senderUrl.startsWith(runtimeBaseUrl)
-    : senderUrl.startsWith('moz-extension://') && !senderUrl.includes('://null');
-  const isExtensionPage = isChromeExtPage || isFirefoxExtPage;
+  const resolvedBaseUrl = normalizeExtensionBaseUrl(
+    extensionBaseUrl ??
+      (typeof chrome !== 'undefined' && typeof chrome.runtime?.getURL === 'function'
+        ? chrome.runtime.getURL('')
+        : ''),
+  );
+  // 若运行环境提供了精确 baseUrl（Chromium / Firefox 均支持 chrome.runtime.getURL('')），
+  // 严格只放行该精确前缀；仅在无 chrome 全局的单测回退为精确的 chrome-extension://<runtimeId>/
+  const expectedPrefix = resolvedBaseUrl || `chrome-extension://${runtimeId}/`;
+  const isExtensionPage = Boolean(senderUrl) && senderUrl.startsWith(expectedPrefix);
 
   if (requireExtensionPage && !isExtensionPage) {
     return {
@@ -81,6 +101,44 @@ export function assertTrustedSender(
     ok: true,
     isExtensionPage,
   };
+}
+
+/**
+ * 判断服务端地址是否属于“非 HTTPS 且非本地回环（localhost / 127.0.0.1 / [::1]）”的明文远程地址（FIN-01）
+ */
+export function isInsecureRemoteHttpUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return false;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol.toLowerCase() === 'http:' && !isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 提取规范化服务端 Origin（protocol + host），非法地址返回 null
+ */
+export function extractServerOrigin(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'https:' && proto !== 'http:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
 }
 
 /**

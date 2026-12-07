@@ -43,6 +43,14 @@ export interface ActiveTabContext {
   blockReason?: string;
 }
 
+/** 后台剪贴板自动清理状态快照（绝不含明文与摘要） */
+export interface ClipboardStatusSnapshot {
+  active: boolean;
+  label: string;
+  clearAt: number;
+  totalSeconds: number;
+}
+
 /** Popup 与 Options 使用的完整状态快照 */
 export interface ExtensionStateSnapshot {
   status: VaultSessionStatus;
@@ -56,6 +64,7 @@ export interface ExtensionStateSnapshot {
   items: VaultItem[];
   sessionNotice: string | null;
   pendingClipboardClear?: boolean;
+  clipboard?: ClipboardStatusSnapshot | null;
 }
 
 /** Content Script 查询当前页内联上下文结果 */
@@ -69,13 +78,13 @@ export interface ContentPageContext {
   matches: InlineCredentialSummary[];
 }
 
-/** 填充单条凭据负载 */
+/** 填充单条凭据负载（FIN-03: expectedOrigin 必填，用于防跨源导航 TOCTOU） */
 export interface FillCredentialPayload {
   id: string;
   username: string;
   password: string;
   totpCode?: string;
-  expectedOrigin?: string;
+  expectedOrigin: string;
 }
 
 /** 提交表单后的保存/更新决策 */
@@ -86,18 +95,25 @@ export interface FormSubmissionDecision {
   existingItemName?: string;
 }
 
-/** 受信任扩展页（Popup / Options）发送给 Service Worker 的消息 */
+/** 受信任扩展页（Popup / Options / Offscreen）发送给 Service Worker 的消息 */
 export type ExtensionPageRequest =
   | { type: 'EXT_GET_STATE' }
-  | { type: 'EXT_CHECK_HEALTH'; serverUrl: string }
-  | { type: 'EXT_SET_SERVER_URL'; serverUrl: string }
-  | { type: 'EXT_LOGIN'; serverUrl: string; email: string; masterPassword: string }
+  | { type: 'EXT_CHECK_HEALTH'; serverUrl: string; allowInsecureHttp?: boolean }
+  | { type: 'EXT_SET_SERVER_URL'; serverUrl: string; allowInsecureHttp?: boolean }
+  | {
+      type: 'EXT_LOGIN';
+      serverUrl: string;
+      email: string;
+      masterPassword: string;
+      allowInsecureHttp?: boolean;
+    }
   | {
       type: 'EXT_REGISTER';
       serverUrl: string;
       email: string;
       masterPassword: string;
       registrationCode?: string;
+      allowInsecureHttp?: boolean;
     }
   | { type: 'EXT_UNLOCK'; masterPassword: string }
   | { type: 'EXT_LOCK' }
@@ -116,8 +132,20 @@ export type ExtensionPageRequest =
     }
   | { type: 'EXT_FILL_ACTIVE_TAB'; tabId: number; itemId: string }
   | { type: 'EXT_FILL_GENERATED_PASSWORD'; tabId: number; password: string }
-  | { type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR'; clearSeconds: number }
+  | {
+      type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR';
+      clearSeconds: number;
+      digestHex: string;
+      label?: string;
+    }
+  | { type: 'EXT_CLEAR_CLIPBOARD_NOW' }
   | { type: 'EXT_ACK_CLIPBOARD_CLEARED' }
+  | {
+      type: 'EXT_OFFSCREEN_CLIPBOARD_CLEARED';
+      digestHex: string;
+      cleared: boolean;
+      matched: boolean;
+    }
   | { type: 'EXT_TOUCH_ACTIVITY' };
 
 /** Content Script 发送给 Service Worker 的最小权限消息（严禁携带 URL/hostname 信任源） */
@@ -160,6 +188,37 @@ export type BackgroundToContentCommand =
       type: 'BG_CMD_STATE_CHANGED';
     };
 
+/** Service Worker -> Offscreen Document 内部受信任指令（仅 Chromium 使用） */
+export type OffscreenClipboardCommand =
+  | {
+      target: 'zv-offscreen';
+      type: 'OFFSCREEN_WRITE_CLIPBOARD';
+      text: string;
+    }
+  | {
+      target: 'zv-offscreen';
+      type: 'OFFSCREEN_CLEAR_CLIPBOARD_IF_MATCH';
+      expectedDigestHex: string;
+    }
+  | {
+      target: 'zv-offscreen';
+      type: 'OFFSCREEN_SCHEDULE_CLIPBOARD_CLEAR';
+      expectedDigestHex: string;
+      delayMs: number;
+    }
+  | {
+      target: 'zv-offscreen';
+      type: 'OFFSCREEN_CANCEL_CLIPBOARD_CLEAR';
+    };
+
+export interface OffscreenClipboardResponse {
+  ok: boolean;
+  cleared?: boolean;
+  matched?: boolean;
+  unreadable?: boolean;
+  written?: boolean;
+}
+
 export type RpcResponse<T = unknown> =
   | { ok: true; data: T }
   | { ok: false; code: string; error: string };
@@ -187,8 +246,10 @@ export type ExtensionMessageResultMap = {
   EXT_UPDATE_PREFERENCES: ExtensionStateSnapshot;
   EXT_FILL_ACTIVE_TAB: { filled: boolean };
   EXT_FILL_GENERATED_PASSWORD: { filled: boolean };
-  EXT_SCHEDULE_CLIPBOARD_CLEAR: { scheduled: boolean };
+  EXT_SCHEDULE_CLIPBOARD_CLEAR: { scheduled: boolean; clipboard: ClipboardStatusSnapshot | null };
+  EXT_CLEAR_CLIPBOARD_NOW: { cleared: boolean; matched: boolean };
   EXT_ACK_CLIPBOARD_CLEARED: { cleared: boolean };
+  EXT_OFFSCREEN_CLIPBOARD_CLEARED: { ok: true };
   EXT_TOUCH_ACTIVITY: { ok: true };
   CS_GET_PAGE_CONTEXT: ContentPageContext;
   CS_REQUEST_FILL_CREDENTIAL: FillCredentialPayload;

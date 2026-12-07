@@ -10,6 +10,7 @@ import type { ExtensionVaultEngine } from './vault-engine.js';
 export interface RouterDependencies {
   engine: ExtensionVaultEngine;
   getRuntimeId: () => string;
+  getExtensionBaseUrl?: () => string;
   getActiveTab: () => Promise<{ tabId: number | null; url: string; title: string }>;
   getTabById: (tabId: number) => Promise<{ tabId: number; url: string; title: string } | null>;
   sendCommandToTab: (
@@ -38,7 +39,9 @@ const TRUSTED_EXT_MESSAGE_TYPES = new Set<string>([
   'EXT_FILL_ACTIVE_TAB',
   'EXT_FILL_GENERATED_PASSWORD',
   'EXT_SCHEDULE_CLIPBOARD_CLEAR',
+  'EXT_CLEAR_CLIPBOARD_NOW',
   'EXT_ACK_CLIPBOARD_CLEARED',
+  'EXT_OFFSCREEN_CLIPBOARD_CLEARED',
   'EXT_TOUCH_ACTIVITY',
 ]);
 
@@ -70,7 +73,12 @@ export function createMessageRouter(deps: RouterDependencies) {
 
     const msg = rawMessage as BackgroundRequestMessage;
     const isExtMsg = TRUSTED_EXT_MESSAGE_TYPES.has(msg.type);
-    const senderCheck = assertTrustedSender(sender, deps.getRuntimeId(), isExtMsg);
+    const senderCheck = assertTrustedSender(
+      sender,
+      deps.getRuntimeId(),
+      isExtMsg,
+      deps.getExtensionBaseUrl?.(),
+    );
     if (!senderCheck.ok) {
       return fail(senderCheck.reason ?? 'FORBIDDEN_SENDER', '拒绝来自未受信任上下文的请求');
     }
@@ -83,11 +91,17 @@ export function createMessageRouter(deps: RouterDependencies) {
         }
 
         case 'EXT_CHECK_HEALTH': {
-          return ok(await engine.checkServerHealth(msg.serverUrl));
+          return ok(
+            await engine.checkServerHealth(msg.serverUrl, {
+              allowInsecureHttp: msg.allowInsecureHttp,
+            }),
+          );
         }
 
         case 'EXT_SET_SERVER_URL': {
-          const serverUrl = await engine.setServerUrl(msg.serverUrl);
+          const serverUrl = await engine.setServerUrl(msg.serverUrl, {
+            allowInsecureHttp: msg.allowInsecureHttp,
+          });
           return ok({ serverUrl });
         }
 
@@ -96,6 +110,7 @@ export function createMessageRouter(deps: RouterDependencies) {
             serverUrl: msg.serverUrl,
             email: msg.email,
             masterPassword: msg.masterPassword,
+            allowInsecureHttp: msg.allowInsecureHttp,
           });
           const activeTab = await deps.getActiveTab();
           return ok(await engine.buildStateSnapshot(activeTab));
@@ -107,6 +122,7 @@ export function createMessageRouter(deps: RouterDependencies) {
             email: msg.email,
             masterPassword: msg.masterPassword,
             registrationCode: msg.registrationCode,
+            allowInsecureHttp: msg.allowInsecureHttp,
           });
           const activeTab = await deps.getActiveTab();
           const state = await engine.buildStateSnapshot(activeTab);
@@ -214,13 +230,32 @@ export function createMessageRouter(deps: RouterDependencies) {
         }
 
         case 'EXT_SCHEDULE_CLIPBOARD_CLEAR': {
-          const scheduled = await engine.scheduleClipboardClear(msg.clearSeconds);
-          return ok({ scheduled });
+          return ok(
+            await engine.scheduleClipboardClear({
+              clearSeconds: msg.clearSeconds,
+              digestHex: msg.digestHex,
+              label: msg.label,
+            }),
+          );
+        }
+
+        case 'EXT_CLEAR_CLIPBOARD_NOW': {
+          const res = await engine.clearClipboardNow();
+          return ok({ cleared: res.cleared, matched: res.matched });
         }
 
         case 'EXT_ACK_CLIPBOARD_CLEARED': {
           await engine.ackClipboardCleared();
           return ok({ cleared: true });
+        }
+
+        case 'EXT_OFFSCREEN_CLIPBOARD_CLEARED': {
+          await engine.handleOffscreenClipboardCleared({
+            digestHex: msg.digestHex,
+            cleared: msg.cleared,
+            matched: msg.matched,
+          });
+          return ok({ ok: true });
         }
 
         case 'EXT_TOUCH_ACTIVITY': {

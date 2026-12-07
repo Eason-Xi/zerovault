@@ -4,7 +4,11 @@ import {
   detectAuthForms,
   isFillableInput,
 } from '../src/content/detector.js';
-import { fillAuthForm, setNativeInputValue } from '../src/content/filler.js';
+import {
+  fillAuthForm,
+  fillAuthFormForOrigin,
+  setNativeInputValue,
+} from '../src/content/filler.js';
 
 interface MockInputConfig {
   tagName?: string;
@@ -275,7 +279,12 @@ describe('表单识别与安全填充逻辑', () => {
 
       const outcome = fillAuthForm(
         form,
-        { id: '1', username: 'alice@zv.dev', password: 'Strong!Password123' },
+        {
+          id: '1',
+          username: 'alice@zv.dev',
+          password: 'Strong!Password123',
+          expectedOrigin: 'https://example.com',
+        },
         opts,
       );
 
@@ -294,7 +303,8 @@ describe('表单识别与安全填充逻辑', () => {
     }
   });
 
-  test('FIN-03: isFillableInput 拦截 opacity:0 与视口外负坐标隐藏诱饵输入框', () => {
+  test('FIN-03: isFillableInput 拦截 opacity:0 / clip / clip-path / 负坐标诱饵框，同时放行长表单正常滚动输入框', () => {
+    // 1. opacity: 0
     const transparentTrap = new MockInput({ type: 'password', name: 'password' });
     expect(
       isFillableInput(transparentTrap as unknown as Element, {
@@ -303,10 +313,67 @@ describe('表单识别与安全填充逻辑', () => {
           visibility: 'visible',
           opacity: '0',
         }),
-        getRectFn: () => ({ width: 120, height: 32, right: 120, bottom: 32 }),
+        getRectFn: () => ({ width: 120, height: 32, left: 20, top: 20, right: 140, bottom: 52 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
       }),
     ).toBe(false);
 
+    // 2. CSS clip: rect(0px, 0px, 0px, 0px) 与 clip: rect(1px, 1px, 1px, 1px)
+    const clipTrap = new MockInput({ type: 'password', name: 'password' });
+    expect(
+      isFillableInput(clipTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+          clip: 'rect(0px, 0px, 0px, 0px)',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, left: 10, top: 10, right: 130, bottom: 42 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
+      }),
+    ).toBe(false);
+
+    expect(
+      isFillableInput(clipTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+          clip: 'rect(1px, 1px, 1px, 1px)',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, left: 10, top: 10, right: 130, bottom: 42 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
+      }),
+    ).toBe(false);
+
+    // 3. CSS clip-path: inset(50%) 与 circle(0px)
+    expect(
+      isFillableInput(clipTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+          clipPath: 'inset(50%)',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, left: 10, top: 10, right: 130, bottom: 42 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
+      }),
+    ).toBe(false);
+
+    expect(
+      isFillableInput(clipTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+          clipPath: 'circle(0px at 50% 50%)',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, left: 10, top: 10, right: 130, bottom: 42 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
+      }),
+    ).toBe(false);
+
+    // 4. 离屏负坐标诱饵框（left: -9999px / top: -500px）
     const offscreenTrap = new MockInput({ type: 'password', name: 'password' });
     expect(
       isFillableInput(offscreenTrap as unknown as Element, {
@@ -316,7 +383,99 @@ describe('表单识别与安全填充逻辑', () => {
           opacity: '1',
         }),
         getRectFn: () => ({ width: 120, height: 32, left: -9999, right: -9879, top: 0, bottom: 32 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
       }),
     ).toBe(false);
+
+    expect(
+      isFillableInput(offscreenTrap as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+        }),
+        getRectFn: () => ({ width: 120, height: 32, left: 20, right: 140, top: -400, bottom: -368 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
+      }),
+    ).toBe(false);
+
+    // 5. 正常长表单：页面底部尚未滚到的输入框可填
+    const belowFoldField = new MockInput({ type: 'password', name: 'password' });
+    expect(
+      isFillableInput(belowFoldField as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+        }),
+        getRectFn: () => ({ width: 240, height: 36, left: 40, right: 280, top: 1800, bottom: 1836 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 0 }),
+      }),
+    ).toBe(true);
+
+    // 6. 正常长表单：用户向下滚动 900px 后，位于文档上方（视口 rect.bottom < 0 但 docBottom > 0）的输入框仍可填
+    const scrolledAboveViewportField = new MockInput({ type: 'email', name: 'email' });
+    expect(
+      isFillableInput(scrolledAboveViewportField as unknown as Element, {
+        getComputedStyleFn: () => ({
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+        }),
+        getRectFn: () => ({ width: 240, height: 36, left: 40, right: 280, top: -300, bottom: -264 }),
+        getScrollOffsetFn: () => ({ scrollX: 0, scrollY: 900 }),
+      }),
+    ).toBe(true);
+  });
+
+  test('FIN-03: fillAuthFormForOrigin 在跨源导航 TOCTOU 时严格拒绝填充，同源时放行', () => {
+    const opts = makeFillOpts();
+    const userField = new MockInput({ type: 'email', name: 'email' });
+    const pwField = new MockInput({ type: 'password', name: 'password' });
+    const form = {
+      container: new MockElement('FORM') as unknown as HTMLElement,
+      usernameField: userField as unknown as HTMLInputElement,
+      passwordField: pwField as unknown as HTMLInputElement,
+      newPasswordField: null,
+      confirmPasswordField: null,
+      otpField: null,
+      allFields: [userField, pwField] as unknown as HTMLInputElement[],
+    };
+
+    // 页面已从 https://github.com 跨源跳转至 https://evil.example -> 必须拒填
+    const blocked = fillAuthFormForOrigin(
+      form,
+      {
+        id: '1',
+        username: 'octocat',
+        password: 'SecretPassword!123',
+        expectedOrigin: 'https://github.com',
+      },
+      'https://evil.example',
+      opts,
+    );
+    expect(blocked.originMismatch).toBe(true);
+    expect(blocked.filledUsername).toBe(false);
+    expect(blocked.filledPassword).toBe(false);
+    expect(userField.value).toBe('');
+    expect(pwField.value).toBe('');
+
+    // 同源时正常填充
+    const allowed = fillAuthFormForOrigin(
+      form,
+      {
+        id: '1',
+        username: 'octocat',
+        password: 'SecretPassword!123',
+        expectedOrigin: 'https://github.com',
+      },
+      'https://github.com',
+      opts,
+    );
+    expect(allowed.originMismatch).toBeUndefined();
+    expect(allowed.filledUsername).toBe(true);
+    expect(allowed.filledPassword).toBe(true);
+    expect(userField.value).toBe('octocat');
+    expect(pwField.value).toBe('SecretPassword!123');
   });
 });

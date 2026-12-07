@@ -6,6 +6,8 @@
   "scripts": {
     "build": "node scripts/build.mjs && node scripts/verify-dist.mjs",
     "build:firefox": "node scripts/build.mjs --target=firefox && node scripts/verify-dist.mjs --dir=dist-firefox --target=firefox",
+    "package": "node scripts/package-dist.mjs",
+    "package:prod": "VITE_DEFAULT_SERVER_URL=https://zerovault.aiwfg.cc node scripts/package-dist.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "bun test tests"
   },

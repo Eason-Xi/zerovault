@@ -1,5 +1,6 @@
 import type { TotpCode, VaultItem } from '@zerovault/client';
 import {
+  isSafeHttpUrl,
   ITEM_KIND_META,
   ItemTypeIcon,
   PasswordDisplay,
@@ -195,11 +196,11 @@ export function ItemDetailSheet({
                       >
                         {u.uri}
                       </span>
-                      {u.uri.startsWith('https://') || u.uri.startsWith('http://') ? (
+                      {isSafeHttpUrl(u.uri) ? (
                         <a
                           href={u.uri}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="zv-btn zv-btn-ghost zv-btn-icon"
                           title="在新标签页打开"
                         >

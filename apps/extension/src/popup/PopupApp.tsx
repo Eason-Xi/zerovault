@@ -1,9 +1,7 @@
 import {
-  type ClipboardCountdownState,
   formatErrorMessage,
   type PassphraseOptions,
   type PasswordOptions,
-  SecureClipboard,
   type VaultItem,
 } from '@zerovault/client';
 import { PasswordGeneratorPanel } from '@zerovault/ui';
@@ -16,10 +14,14 @@ import {
   Shield,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { sha256Hex } from '../shared/clipboard-crypto.js';
 import { sendExtensionMessage } from '../shared/rpc.js';
 import { applyThemePreference } from '../shared/theme.js';
-import type { ExtensionStateSnapshot } from '../types/messages.js';
+import type {
+  ClipboardStatusSnapshot,
+  ExtensionStateSnapshot,
+} from '../types/messages.js';
 import { AuthView } from './components/AuthView.js';
 import { ItemDetailSheet } from './components/ItemDetailSheet.js';
 import { LockView } from './components/LockView.js';
@@ -34,19 +36,8 @@ export function PopupApp() {
   const [showQuickAdd, setShowQuickAdd] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [clipboardState, setClipboardState] = useState<ClipboardCountdownState>({
-    active: false,
-    label: null,
-    remainingSeconds: 0,
-    totalSeconds: 0,
-  });
-
-  const clipboardRef = useRef<SecureClipboard | null>(null);
-  if (!clipboardRef.current) {
-    clipboardRef.current = new SecureClipboard({
-      onStateChange: (next) => setClipboardState(next),
-    });
-  }
+  const [clipboardBanner, setClipboardBanner] = useState<ClipboardStatusSnapshot | null>(null);
+  const [remainingClipSeconds, setRemainingClipSeconds] = useState(0);
 
   const showToastMessage = useCallback((msg: string) => {
     setToast(msg);
@@ -58,14 +49,35 @@ export function PopupApp() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  // 仅用于 Popup 打开期间展示后台倒计时；真正清理任务完全由 Background + Offscreen/Alarm 托管
+  useEffect(() => {
+    if (!clipboardBanner?.active) {
+      setRemainingClipSeconds(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const left = Math.ceil((clipboardBanner.clearAt - Date.now()) / 1000);
+      if (left <= 0) {
+        setClipboardBanner(null);
+        setRemainingClipSeconds(0);
+      } else {
+        setRemainingClipSeconds(left);
+      }
+    };
+    updateRemaining();
+    const timer = setInterval(updateRemaining, 500);
+    return () => clearInterval(timer);
+  }, [clipboardBanner]);
+
   const refreshState = useCallback(async () => {
     try {
       const snap = await sendExtensionMessage({ type: 'EXT_GET_STATE' });
-      if (snap.pendingClipboardClear && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText('').catch(() => {});
-        await sendExtensionMessage({ type: 'EXT_ACK_CLIPBOARD_CLEARED' }).catch(() => {});
+      if (snap.pendingClipboardClear) {
+        // 后台无法读剪贴板时的兜底补清：委托后台校验摘要后清理，不无脑清空他人剪贴板
+        await sendExtensionMessage({ type: 'EXT_CLEAR_CLIPBOARD_NOW' }).catch(() => {});
       }
       setState(snap);
+      setClipboardBanner(snap.clipboard ?? null);
       applyThemePreference(snap.preferences.theme);
       setLoadError(null);
     } catch (err) {
@@ -84,24 +96,33 @@ export function PopupApp() {
   const handleCopy = useCallback(
     (text: string, label: string) => {
       const clearSecs = state?.preferences.clipboardClearSeconds ?? 30;
-      void clipboardRef.current
-        ?.copy(text, { label, autoClearSeconds: clearSecs })
-        .then(() => {
+      void (async () => {
+        try {
+          if (!navigator.clipboard?.writeText) {
+            throw new Error('剪贴板不可用');
+          }
+          await navigator.clipboard.writeText(text);
           if (clearSecs > 0) {
-            void sendExtensionMessage({
+            const digestHex = await sha256Hex(text);
+            const scheduled = await sendExtensionMessage({
               type: 'EXT_SCHEDULE_CLIPBOARD_CLEAR',
               clearSeconds: clearSecs,
-            }).catch(() => {});
+              digestHex,
+              label,
+            });
+            setClipboardBanner(scheduled.clipboard);
+          } else {
+            setClipboardBanner(null);
           }
           showToastMessage(
             clearSecs > 0
-              ? `已复制${label}（${clearSecs} 秒后自动清空）`
+              ? `已复制${label}（${clearSecs} 秒后后台自动清空）`
               : `已复制${label}`,
           );
-        })
-        .catch(() => {
+        } catch {
           showToastMessage('复制失败，请检查浏览器剪贴板权限');
-        });
+        }
+      })();
       void sendExtensionMessage({ type: 'EXT_TOUCH_ACTIVITY' }).catch(() => {});
     },
     [state?.preferences.clipboardClearSeconds, showToastMessage],
@@ -143,10 +164,10 @@ export function PopupApp() {
   };
 
   const handleLock = async () => {
-    await clipboardRef.current?.clearNow();
     const next = await sendExtensionMessage({ type: 'EXT_LOCK' });
     setSelectedItem(null);
     setShowQuickAdd(false);
+    setClipboardBanner(null);
     setState(next);
   };
 
@@ -231,8 +252,10 @@ export function PopupApp() {
       <AuthView
         initialServerUrl={state.serverUrl}
         sessionNotice={state.sessionNotice}
+        clipboardClearSeconds={state.preferences.clipboardClearSeconds}
         onAuthenticated={(next) => {
           setState(next);
+          setClipboardBanner(next.clipboard ?? null);
           applyThemePreference(next.preferences.theme);
         }}
         onOpenOptions={handleOpenOptions}
@@ -349,22 +372,26 @@ export function PopupApp() {
       </div>
 
       <div className="zve-footer-bar">
-        {clipboardState.active ? (
+        {clipboardBanner?.active && remainingClipSeconds > 0 ? (
           <>
             <span>
               剪贴板将在{' '}
               <strong className="zv-mono" style={{ color: 'var(--zv-accent-text)' }}>
-                {clipboardState.remainingSeconds}s
+                {remainingClipSeconds}s
               </strong>{' '}
-              后自动清空（{clipboardState.label}）
+              后后台自动清空（{clipboardBanner.label}）
             </span>
             <button
               type="button"
               className="zv-btn zv-btn-ghost zv-btn-sm"
               style={{ height: 24, padding: '0 6px' }}
               onClick={() => {
-                void clipboardRef.current?.clearNow();
-                void sendExtensionMessage({ type: 'EXT_ACK_CLIPBOARD_CLEARED' }).catch(() => {});
+                void sendExtensionMessage({ type: 'EXT_CLEAR_CLIPBOARD_NOW' })
+                  .then(() => {
+                    setClipboardBanner(null);
+                    showToastMessage('已安全核对并清空剪贴板');
+                  })
+                  .catch(() => {});
               }}
             >
               立即清空

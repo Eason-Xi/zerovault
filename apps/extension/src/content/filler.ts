@@ -9,6 +9,7 @@ export interface FillOutcome {
   filledUsername: boolean;
   filledPassword: boolean;
   filledOtp: boolean;
+  originMismatch?: boolean;
 }
 
 /**
@@ -54,6 +55,27 @@ export function setNativeInputValue(
   }
 
   return true;
+}
+
+/**
+ * 带 expectedOrigin 强校验的防 TOCTOU 表单填充入口（FIN-03）
+ * 若当前页面 origin 与后台授权填充时的 expectedOrigin 不一致，立即拒绝写入。
+ */
+export function fillAuthFormForOrigin(
+  form: DetectedAuthForm,
+  payload: FillCredentialPayload,
+  currentOrigin: string,
+  options?: FillabilityOptions,
+): FillOutcome {
+  if (!payload.expectedOrigin || currentOrigin !== payload.expectedOrigin) {
+    return {
+      filledUsername: false,
+      filledPassword: false,
+      filledOtp: false,
+      originMismatch: true,
+    };
+  }
+  return fillAuthForm(form, payload, options);
 }
 
 /**
