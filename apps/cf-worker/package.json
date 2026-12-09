@@ -10,7 +10,7 @@
     "test": "bash tests/run.sh",
     "cf-typegen": "wrangler types .wrangler/worker-configuration.d.ts",
     "db:migrate:local": "wrangler d1 migrations apply zerovault-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply zerovault-db --remote",
+    "db:migrate:remote": "wrangler d1 migrations apply zerovault-db --remote --env production",
     "deploy:dry-run": "wrangler deploy --dry-run"
   },
   "dependencies": {

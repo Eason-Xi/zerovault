@@ -27,7 +27,7 @@
     "ZV_REFRESH_TOKEN_TTL_DAYS": "30"
   },
 
-  // Cloudflare D1 关系型数据库（执行 `wrangler d1 create zerovault-db` 后替换下方 database_id）
+  // 默认环境使用 Wrangler 本地 D1；远端数据库绑定单独配置在 production。
   "d1_databases": [
     {
       "binding": "DB",
@@ -53,26 +53,45 @@
       "tag": "v1",
       "new_sqlite_classes": ["VaultHub"]
     }
-  ]
+  ],
 
-  // ---------------------------------------------------------------------------
-  // 可选：生产自定义域名（确认切换线上域名时取消注释）
-  // ---------------------------------------------------------------------------
-  // , "routes": [
-  //   {
-  //     "pattern": "zerovault.aiwfg.cc",
-  //     "custom_domain": true
-  //   }
-  // ]
-
-  // ---------------------------------------------------------------------------
-  // 可选：Workers Static Assets 前后端同域托管（先运行根目录 `bun run build:web`）
-  // 开启后，API (/health, /api/v1/*) 由 Worker 处理，其余静态文件与 SPA 路由由边缘 CDN 托管
-  // ---------------------------------------------------------------------------
-  // , "assets": {
-  //   "directory": "../web/dist",
-  //   "binding": "ASSETS",
-  //   "not_found_handling": "single-page-application",
-  //   "run_worker_first": ["/health", "/api/*"]
-  // }
+  "env": {
+    "production": {
+      "name": "zerovault-sync",
+      "workers_dev": true,
+      "preview_urls": false,
+      "secrets": {
+        "required": ["ZV_JWT_SECRET", "ZV_PRELOGIN_PEPPER", "ZV_REGISTRATION_CODE"]
+      },
+      "vars": {
+        "ZV_ALLOW_REGISTRATION": "true",
+        "ZV_CORS_ORIGINS": "tauri://localhost,http://tauri.localhost,https://zerovault-sync.wangfugui1799.workers.dev,https://zerovault.aiwfg.cc,chrome-extension://efhincjmjljnnalejokpfohjcmjlamao",
+        "ZV_RATE_LIMIT_PER_MIN": "30",
+        "ZV_ACCESS_TOKEN_TTL_SECS": "900",
+        "ZV_REFRESH_TOKEN_TTL_DAYS": "30"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zerovault-db",
+          "database_id": "d62bb557-eb3b-40c0-82fb-2a190fb555d6",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "VAULT_HUB",
+            "class_name": "VaultHub"
+          }
+        ]
+      },
+      "assets": {
+        "directory": "../web/dist",
+        "binding": "ASSETS",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": ["/health", "/api/*"]
+      }
+    }
+  }
 }
